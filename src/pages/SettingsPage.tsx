@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronDown, Copy, Database, Eye, Globe, KeyRound, Loader2, Palette, Plug, Plus, RefreshCw, Save, Sparkles, Timer, Type, X } from "lucide-react";
 import { toast } from "sonner";
@@ -8,6 +8,7 @@ import { useTheme, type Accent, type ThemeMode } from "../lib/theme";
 import { Button, Chip, Field, Modal, Switch } from "../components/ui";
 import { PaperSettings } from "../components/PaperSettings";
 import { loadPaperStyle, savePaperStyle, type PaperStyle } from "../lib/paper";
+import { isValidCustomMinutes, MAX_TIMER_MINUTES } from "../lib/timer";
 
 type Endpoint = "none" | AiProvider;
 
@@ -30,6 +31,7 @@ const ACCENTS: { value: Accent; label: string }[] = [
 
 const THEMES: { value: ThemeMode; label: string }[] = [
   { value: "light", label: "浅色" },
+  { value: "white", label: "纯白" },
   { value: "dark", label: "深色" },
   { value: "system", label: "跟随系统" },
 ];
@@ -50,7 +52,7 @@ function isLocalEndpoint(base: string) {
   return b.includes("127.0.0.1") || b.includes("localhost") || b.includes("0.0.0.0") || b.includes("::1");
 }
 
-/* 后端把服务端原文放在错误里；Tauri invoke 失败时可能抛字符串，也可能抛 Error，统一成正文。 */
+/* Tauri invoke 可能抛字符串，也可能抛 Error。 */
 function errText(e: unknown) {
   const raw = e instanceof Error ? e.message : typeof e === "string" ? e : String(e);
   return raw.replace(/^Error:\s*/i, "").trim() || "未知错误";
@@ -90,12 +92,23 @@ export default function SettingsPage() {
   const [backups, setBackups] = useState<string[]>([]);
   const [backupsBusy, setBackupsBusy] = useState(false);
   const [restoring, setRestoring] = useState<string | null>(null);
+  const [backupPath, setBackupPath] = useState("");
   const [paper, setPaper] = useState<PaperStyle>(() => loadPaperStyle());
   const [mcp, setMcp] = useState<McpStatus | null>(null);
+  const [mcpEnabled, setMcpEnabled] = useState(false);
   const [mcpPort, setMcpPort] = useState("17890");
   const [mcpReadonly, setMcpReadonly] = useState(true);
   const [mcpBusy, setMcpBusy] = useState(false);
   const [mcpCopied, setMcpCopied] = useState("");
+  const timerSavingRef = useRef(false);
+  const timerPendingRef = useRef<{ presets: number[]; defaultTimer: number } | null>(null);
+
+  function syncMcp(status: McpStatus) {
+    setMcp(status);
+    setMcpEnabled(status.enabled);
+    setMcpPort(String(status.port));
+    setMcpReadonly(status.readonly);
+  }
 
   useEffect(() => {
     if (!q.data) return;
@@ -113,7 +126,7 @@ export default function SettingsPage() {
       thinkingVision: s.thinking_vision ?? false,
       thinkingExplain: s.thinking_explain ?? false,
       prompt: s.custom_prompt ?? "",
-      presets: (s.timer_presets ?? []).filter((m) => Number.isFinite(m) && m > 0),
+      presets: (s.timer_presets ?? []).filter((m) => Number.isFinite(m) && m > 0 && m <= MAX_TIMER_MINUTES),
       defaultTimer: s.default_timer ?? 0,
     });
     setEndpoint(s.provider || endpointOf(s.base_url ?? ""));
@@ -140,13 +153,12 @@ export default function SettingsPage() {
       .mcpStatus()
       .then((status) => {
         if (!alive) return;
-        setMcp(status);
-        setMcpPort(String(status.port));
-        setMcpReadonly(status.readonly);
+        syncMcp(status);
       })
       .catch(() => {
-        /* 浏览器预览或后端未就绪时静默，卡片仍可手动配置。 */
+        /* 浏览器预览未实现 MCP 命令。 */
       });
+    api.backupDir().then((dir) => { if (alive) setBackupPath(dir); }).catch(() => undefined);
     return () => {
       alive = false;
     };
@@ -199,10 +211,10 @@ export default function SettingsPage() {
     }
   }
 
-  async function save() {
+  async function saveAi() {
     setBusy(true);
     try {
-      await api.saveSettings({
+      const saved = await api.saveSettings({
         apiKey: form.apiKey,
         clearKey: form.clearKey,
         model: form.model,
@@ -215,16 +227,11 @@ export default function SettingsPage() {
         thinking_vision: form.thinkingVision,
         thinking_explain: form.thinkingExplain,
         custom_prompt: form.prompt,
-        timer_presets: form.presets,
-        default_timer: form.defaultTimer,
-        accent,
-        theme,
       });
-      const kept = form.clearKey ? false : form.hasKey || !!form.apiKey.trim();
-      setForm((f) => ({ ...f, apiKey: "", clearKey: false, hasKey: kept }));
-      toast.success("设置已保存");
+      setForm((f) => ({ ...f, apiKey: "", clearKey: false, hasKey: saved.has_api_key }));
+      toast.success("AI 设置已保存");
     } catch (e) {
-      toast.error(`保存失败：${e}`);
+      toast.error(`保存失败：${errText(e)}`);
     } finally {
       setBusy(false);
     }
@@ -259,8 +266,8 @@ export default function SettingsPage() {
 
   function addPreset() {
     const n = Math.round(Number(presetInput));
-    if (!Number.isFinite(n) || n <= 0 || n > 600) {
-      toast.error("请输入 1~600 之间的分钟数。");
+    if (!Number.isFinite(n) || !isValidCustomMinutes(n)) {
+      toast.error("请输入 1~1440 之间的分钟数。");
       return;
     }
     if (form.presets.includes(n)) {
@@ -271,19 +278,40 @@ export default function SettingsPage() {
       toast.error("最多保留 8 个预设。");
       return;
     }
-    setForm((f) => ({ ...f, presets: [...f.presets, n].sort((a, b) => a - b) }));
+    persistTimer([...form.presets, n].sort((a, b) => a - b), form.defaultTimer);
     setPresetInput("");
   }
 
   function removePreset(n: number) {
-    setForm((f) => ({
-      ...f,
-      presets: f.presets.filter((x) => x !== n),
-      defaultTimer: f.defaultTimer === n ? 0 : f.defaultTimer,
-    }));
+    persistTimer(
+      form.presets.filter((x) => x !== n),
+      form.defaultTimer === n ? 0 : form.defaultTimer,
+    );
   }
 
-  async function applyMcp(enabled: boolean, readonly = mcpReadonly) {
+  function persistTimer(presets: number[], defaultTimer: number) {
+    setForm((f) => ({ ...f, presets, defaultTimer }));
+    timerPendingRef.current = { presets, defaultTimer };
+    void flushTimer();
+  }
+
+  async function flushTimer() {
+    if (timerSavingRef.current) return;
+    const next = timerPendingRef.current;
+    if (!next) return;
+    timerPendingRef.current = null;
+    timerSavingRef.current = true;
+    try {
+      await api.saveSettings({ timer_presets: next.presets, default_timer: next.defaultTimer });
+    } catch (e) {
+      toast.error(`计时设置保存失败：${errText(e)}`);
+    } finally {
+      timerSavingRef.current = false;
+      if (timerPendingRef.current) void flushTimer();
+    }
+  }
+
+  async function applyMcp() {
     const port = Math.round(Number(mcpPort));
     if (!Number.isFinite(port) || port < 1024 || port > 65535) {
       toast.error("MCP 端口需要是 1024~65535 之间的整数。");
@@ -291,12 +319,10 @@ export default function SettingsPage() {
     }
     setMcpBusy(true);
     try {
-      const status = await api.mcpConfigure({ enabled, port, readonly });
-      setMcp(status);
-      setMcpPort(String(status.port));
-      setMcpReadonly(status.readonly);
+      const status = await api.mcpConfigure({ enabled: mcpEnabled, port, readonly: mcpReadonly });
+      syncMcp(status);
       if (status.lastError) throw new Error(status.lastError);
-      toast.success(enabled ? "MCP 已启动：127.0.0.1:" + status.port : "MCP 已停止");
+      toast.success(status.enabled ? "MCP 已启动：127.0.0.1:" + status.port : "MCP 已停止");
     } catch (e) {
       toast.error("MCP 操作失败：" + errText(e));
     } finally {
@@ -305,12 +331,11 @@ export default function SettingsPage() {
   }
 
   async function regenerateMcp() {
+    if (!window.confirm("重置 Token？旧连接会立即失效。")) return;
     setMcpBusy(true);
     try {
       const status = await api.mcpRegenerateToken();
-      setMcp(status);
-      setMcpPort(String(status.port));
-      setMcpReadonly(status.readonly);
+      syncMcp(status);
       toast.success("Token 已重新生成；旧连接会立即失效。");
     } catch (e) {
       toast.error("重新生成失败：" + errText(e));
@@ -350,9 +375,9 @@ export default function SettingsPage() {
     setBacking(true);
     try {
       const msg = await api.backupNow();
-      toast.success(msg || "备份已保存");
+      toast.success(msg ? `备份已保存：${msg}` : "备份已保存");
     } catch (e) {
-      toast.error(`备份失败：${e}`);
+      toast.error(`备份失败：${errText(e)}`);
     } finally {
       setBacking(false);
     }
@@ -370,28 +395,50 @@ export default function SettingsPage() {
     }
   }
 
+  async function refreshAfterRestore() {
+    try {
+      const status = await api.mcpStatus();
+      syncMcp(status);
+    } catch {
+      undefined;
+    }
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: ["sets"] }),
+      qc.invalidateQueries({ queryKey: ["set"] }),
+      qc.invalidateQueries({ queryKey: ["bank"] }),
+      qc.invalidateQueries({ queryKey: ["tags"] }),
+      qc.invalidateQueries({ queryKey: ["tagGroups"] }),
+      qc.invalidateQueries({ queryKey: ["folders"] }),
+      qc.invalidateQueries({ queryKey: ["records"] }),
+      qc.invalidateQueries({ queryKey: ["attempt"] }),
+      qc.invalidateQueries({ queryKey: ["mistakes"] }),
+      qc.invalidateQueries({ queryKey: ["settings"] }),
+    ]);
+  }
+
   async function restore(name: string) {
     setRestoring(name);
     try {
-      await api.restoreBackup(name);
+      const result = await api.restoreBackup(name);
       setRestoreOpen(false);
-      toast.success("已恢复备份");
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["sets"] }),
-        qc.invalidateQueries({ queryKey: ["set"] }),
-        qc.invalidateQueries({ queryKey: ["bank"] }),
-        qc.invalidateQueries({ queryKey: ["tags"] }),
-        qc.invalidateQueries({ queryKey: ["tagGroups"] }),
-        qc.invalidateQueries({ queryKey: ["folders"] }),
-        qc.invalidateQueries({ queryKey: ["records"] }),
-        qc.invalidateQueries({ queryKey: ["attempt"] }),
-        qc.invalidateQueries({ queryKey: ["mistakes"] }),
-        qc.invalidateQueries({ queryKey: ["settings"] }),
-      ]);
+      if (result?.missing_media?.length) {
+        toast.warning(
+          `已恢复备份，但缺少 ${result.missing_media.length} 个音频文件：${result.missing_media.slice(0, 5).join("、")}${result.missing_media.length > 5 ? " 等" : ""}。请把对应音频放回媒体目录。`,
+          { duration: 12000 },
+        );
+      } else {
+        toast.success(result?.restored_media ? `已恢复备份，并带回 ${result.restored_media} 个音频文件` : "已恢复备份");
+      }
     } catch (e) {
-      toast.error(`恢复失败：${errText(e)}`);
+      toast.error(`恢复失败，当前数据未改动：${errText(e)}`, { duration: 10000 });
     } finally {
-      setRestoring(null);
+      try {
+        await refreshAfterRestore();
+      } catch {
+        undefined;
+      } finally {
+        setRestoring(null);
+      }
     }
   }
 
@@ -401,19 +448,14 @@ export default function SettingsPage() {
   const canTest = !aiOff && !!form.baseUrl.trim() && !!form.model.trim() && (keyReady || local);
   const visionBase = form.visionBaseUrl.trim() || form.baseUrl.trim();
   const canTestVision = !aiOff && !!form.visionModel.trim() && !!visionBase && (keyReady || isLocalEndpoint(visionBase));
+  const mcpDirty = mcp
+    ? mcpEnabled !== mcp.enabled || mcpReadonly !== mcp.readonly || Number(mcpPort) !== mcp.port
+    : mcpEnabled || !mcpReadonly || mcpPort !== "17890";
 
   return (
     <main className="page page-narrow settings-page">
       <div className="page-head">
-        <div>
-          <h1>设置</h1>
-          <div className="sub">AI 可选，计时与外观按你的习惯来。</div>
-        </div>
-        <div className="acts">
-          <Button variant="primary" onClick={() => void save()} disabled={busy}>
-            {busy ? <Loader2 size={15} className="spin" /> : <Save size={15} />} 保存设置
-          </Button>
-        </div>
+        <h1>设置</h1>
       </div>
 
       <section className="panel panel-pad">
@@ -431,9 +473,6 @@ export default function SettingsPage() {
             <Chip tone="warn">待填 Key</Chip>
           )}
         </div>
-        <div className="panel-sub settings-lead">
-          提问、判卷、整理与分图共用；Key 只存本机。
-        </div>
 
         <div className="seg settings-seg" role="group" aria-label="AI 服务">
           {ENDPOINTS.map((e) => (
@@ -443,11 +482,7 @@ export default function SettingsPage() {
           ))}
         </div>
 
-        {aiOff ? (
-          <div className="settings-off">
-            默认不使用；需要时选一个服务并填 Key。
-          </div>
-        ) : (
+        {!aiOff ? (
           <>
             <div className="form-grid settings-grid">
               <Field
@@ -536,7 +571,7 @@ export default function SettingsPage() {
                   </Button>
                 </div>
               </Field>
-              <Field label="视觉 API 地址（可选）" hint="留空沿用上面的 API 地址；也可以单独指向另一家兼容服务。">
+              <Field label="视觉 API 地址（可选）" hint="留空沿用主地址。">
                 <input
                   className="input"
                   value={form.visionBaseUrl}
@@ -584,8 +619,15 @@ export default function SettingsPage() {
                 placeholder="例如：先点出错因，再给一句可复述的记忆点。"
               />
             </Field>
+          </>
+        ) : null}
 
-            <div className="form-actions">
+        <div className="form-actions">
+          <Button variant="primary" onClick={() => void saveAi()} disabled={busy}>
+            {busy ? <Loader2 size={15} className="spin" /> : <Save size={15} />} 保存 AI 设置
+          </Button>
+          {!aiOff ? (
+            <>
               <Button onClick={() => void test("chat")} disabled={!canTest || testing !== null}>
                 {testing === "chat" ? <Loader2 size={15} className="spin" /> : <Sparkles size={15} />} 测试连接
               </Button>
@@ -599,10 +641,9 @@ export default function SettingsPage() {
                   <Chip tone="ok"><Check size={12} /> 视觉可用</Chip>
                 </span>
               ) : null}
-              <span className="small muted"><KeyRound size={13} /> 用当前填写的配置直接测试，不必先保存。</span>
-            </div>
-          </>
-        )}
+            </>
+          ) : null}
+        </div>
       </section>
 
       <section className="panel panel-pad">
@@ -616,45 +657,31 @@ export default function SettingsPage() {
             <Chip>已关闭</Chip>
           )}
         </div>
-        <div className="panel-sub">
-          让外部 Agent 读取题库、校验导入并写入试卷；默认只读，写操作需要显式关闭只读。
-        </div>
 
         <div className="form-grid settings-grid">
           <Field label="启用本地服务" hint="只监听 127.0.0.1，不暴露到局域网。">
             <div className="settings-switch-row">
-              <Switch on={!!mcp?.enabled} onChange={(v) => void applyMcp(v)} label="启用 MCP" />
-              <span className="small muted">{mcp?.enabled ? "外部 Agent 现在可以连接。" : "关闭时端口不监听。"}</span>
+              <Switch on={mcpEnabled} onChange={setMcpEnabled} label="启用 MCP" />
             </div>
           </Field>
-          <Field label="端口" hint="默认 17890；修改后需要重新应用。">
+          <Field label="端口" hint="默认 17890；修改后需保存并应用。">
             <input
               className="input"
               inputMode="numeric"
               value={mcpPort}
               onChange={(e) => setMcpPort(e.target.value.replace(/[^0-9]/g, ""))}
-              onBlur={() => {
-                if (mcp?.enabled && Number(mcpPort) !== mcp.port) void applyMcp(true);
-              }}
               aria-label="MCP 端口"
             />
           </Field>
           <Field label="只读模式" hint="开启后拒绝导入、改题、改名等写操作。">
             <div className="settings-switch-row">
-              <Switch
-                on={mcpReadonly}
-                onChange={(v) => {
-                  setMcpReadonly(v);
-                  if (mcp?.enabled) void applyMcp(true, v);
-                }}
-                label="只读模式"
-              />
+              <Switch on={mcpReadonly} onChange={setMcpReadonly} label="只读模式" />
             </div>
           </Field>
           <div className="field">
             <label>应用配置</label>
             <div className="form-actions">
-              <Button size="sm" onClick={() => void applyMcp(!!mcp?.enabled)} disabled={mcpBusy}>
+              <Button size="sm" onClick={() => void applyMcp()} disabled={mcpBusy || !mcpDirty}>
                 {mcpBusy ? <Loader2 size={14} className="spin" /> : <Save size={14} />} 保存并应用
               </Button>
               <Button size="sm" variant="ghost" onClick={() => void regenerateMcp()} disabled={mcpBusy}>
@@ -696,8 +723,7 @@ export default function SettingsPage() {
       </section>
 
       <section className="panel panel-pad">
-        <div className="panel-title settings-title"><Palette size={17} /> 外观</div>
-        <div className="panel-sub">选中即生效，保存后下次打开仍沿用。</div>
+        <div className="panel-title settings-title"><Palette size={17} /> 外观 <Chip>自动保存</Chip></div>
         <div className="form-grid settings-grid">
           <Field label="主题色">
             <div className="seg settings-seg" role="group" aria-label="主题色">
@@ -721,8 +747,7 @@ export default function SettingsPage() {
       </section>
 
       <section className="panel panel-pad">
-        <div className="panel-title settings-title"><Timer size={17} /> 默认计时</div>
-        <div className="panel-sub">整卷页会直接列出这些分钟数，也可以临时改成自定义。</div>
+        <div className="panel-title settings-title"><Timer size={17} /> 默认计时 <Chip>自动保存</Chip></div>
 
         <div className="settings-presets">
           <div className="settings-chips">
@@ -736,7 +761,7 @@ export default function SettingsPage() {
                 </span>
               ))
             ) : (
-              <span className="small muted">还没有预设，添加几个常用时长。</span>
+              <span className="small muted">还没有预设。</span>
             )}
           </div>
           <div className="settings-preset-add">
@@ -760,11 +785,11 @@ export default function SettingsPage() {
           </div>
         </div>
 
-        <Field label="默认值">
+        <Field label="自定义计时默认值">
           <select
             className="select"
             value={form.defaultTimer}
-            onChange={(e) => setForm({ ...form, defaultTimer: Number(e.target.value) })}
+            onChange={(e) => persistTimer(form.presets, Number(e.target.value))}
           >
             <option value={0}>不限时</option>
             {form.presets.map((m) => (
@@ -775,8 +800,7 @@ export default function SettingsPage() {
       </section>
 
       <section className="panel panel-pad">
-        <div className="panel-title settings-title"><Type size={17} /> 试卷排版</div>
-        <div className="panel-sub">内置一套纸面默认方案；改动即时生效，考试页顶栏的「排版」也能随时调。</div>
+        <div className="panel-title settings-title"><Type size={17} /> 试卷排版 <Chip>自动保存</Chip></div>
         <PaperSettings
           style={paper}
           onChange={(next) => {
@@ -788,7 +812,10 @@ export default function SettingsPage() {
 
       <section className="panel panel-pad">
         <div className="panel-title settings-title"><Database size={17} /> 数据与备份</div>
-        <div className="panel-sub">所有题目、作答、错题都在本机。换电脑前先备份。</div>
+        <div className="panel-sub">
+          备份包含题库数据库、听力音频与清单。换电脑时把整个备份文件夹复制到新电脑的备份目录，再点「恢复备份」。
+        </div>
+        {backupPath ? <div className="small muted" style={{ marginTop: 6, wordBreak: "break-all" }}>备份目录：<code>{backupPath}</code></div> : null}
         <div className="form-actions">
           <Button onClick={() => void backup()} disabled={backing}>
             {backing ? <Loader2 size={15} className="spin" /> : <Database size={15} />} 立即备份
@@ -800,7 +827,9 @@ export default function SettingsPage() {
       </section>
 
       <Modal open={restoreOpen} onClose={() => setRestoreOpen(false)} title="恢复备份" width={520}>
-        <div className="panel-sub">恢复会覆盖当前题库、练习记录与错题；本机 AI Key 和 MCP Token 会保留。</div>
+        <div className="panel-sub">
+          恢复会覆盖当前题库、练习记录与错题；本机 AI Key 与 MCP 配置会保留。旧版 .db 备份不包含音频文件。
+        </div>
         {backupsBusy ? (
           <div className="small muted backup-empty"><Loader2 size={15} className="spin" /> 正在读取备份…</div>
         ) : backups.length === 0 ? (

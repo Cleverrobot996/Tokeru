@@ -1,26 +1,24 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   BookmarkPlus,
   Check,
-  CheckSquare,
   ChevronDown,
   Columns3,
   Folder as FolderIcon,
   ImagePlus,
-  ListChecks,
   ListFilter,
   Loader2,
-  Minus,
+  Pencil,
   Play,
   Plus,
   Printer,
+  RotateCcw,
   Rows3,
   ScanSearch,
   Sparkles,
-  Square,
   Tag,
   X,
 } from "lucide-react";
@@ -29,9 +27,10 @@ import { api } from "../lib/api";
 import AutoFigures from "../components/AutoFigures";
 import { PaperDoc, PaperQuestion, shortNo } from "../components/PaperView";
 import type { PaperGroup } from "../components/PaperView";
+import StartPracticeDialog from "../components/StartPracticeDialog";
 import { TagChips } from "../components/TagChips";
 import { Modal } from "../components/ui";
-import type { Folder, Material, QType, Question, ScorePlanResult, Section, TagInfo } from "../lib/types";
+import type { AttemptSummary, Folder, Material, QType, Question, ScorePlanResult, Section, TagInfo } from "../lib/types";
 import { QTYPE_LABEL, acceptText, answerText, qtypeLabel } from "../lib/labels";
 import { loadPaperStyle, paperCssVars, type PaperStyle } from "../lib/paper";
 import { richInlineHtml, richStemHtml, richTextHtml } from "../lib/richText";
@@ -165,6 +164,7 @@ function questionElement(id: number, mode: ViewMode): HTMLElement | null {
 export default function AnswersPage() {
   const { setId } = useParams();
   const nav = useNavigate();
+  const loc = useLocation();
   const qc = useQueryClient();
   const [params, setParams] = useSearchParams();
   const sid = Number(setId);
@@ -173,6 +173,11 @@ export default function AnswersPage() {
   const setQ = useQuery({ queryKey: ["set", sid], queryFn: () => api.getSet(sid), enabled: Number.isFinite(sid) });
   const foldersQ = useQuery({ queryKey: ["folders"], queryFn: () => api.listFolders() });
   const tagsQ = useQuery({ queryKey: ["tags"], queryFn: () => api.listTags() });
+  const draftQ = useQuery({
+    queryKey: ["records", "draft", "exam", sid],
+    queryFn: () => api.listDrafts({ setId: sid, mode: "exam" }),
+    enabled: Number.isFinite(sid),
+  });
 
   const [mode, setMode] = useState<ViewMode>(() => {
     try {
@@ -181,18 +186,18 @@ export default function AnswersPage() {
       return "detailed";
     }
   });
+  const [editing, setEditing] = useState(false);
   const [setTagsOverride, setSetTagsOverride] = useState<string[] | null>(null);
   const [setSaving, setSetSaving] = useState(false);
   const [folderValue, setFolderValue] = useState("");
   const [folderBusy, setFolderBusy] = useState(false);
   const [activeSection, setActiveSection] = useState<number | null>(null);
   const [flashId, setFlashId] = useState<number | null>(null);
-  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
   const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set());
   const [savingMap, setSavingMap] = useState<Record<number, string | undefined>>({});
-  const [collecting, setCollecting] = useState(false);
   const [autoFiguresOpen, setAutoFiguresOpen] = useState(false);
   const [scorePlanOpen, setScorePlanOpen] = useState(false);
+  const [startOpen, setStartOpen] = useState(false);
   const [paperStyle, setPaperStyle] = useState<PaperStyle>(() => loadPaperStyle());
   const scrolledRef = useRef("");
   const focusTimer = useRef<number | null>(null);
@@ -228,8 +233,6 @@ export default function AnswersPage() {
       .filter((group) => group.questions.length > 0);
   }, [setQ.data]);
 
-  const allQuestions = useMemo(() => groups.flatMap((group) => group.questions), [groups]);
-
   const materialMap = useMemo(() => {
     const map = new Map<number, Material>();
     for (const material of setQ.data?.materials ?? []) map.set(material.id, material);
@@ -249,17 +252,40 @@ export default function AnswersPage() {
   );
 
   const folderList = useMemo(() => flattenFolders(foldersQ.data ?? []), [foldersQ.data]);
-  const currentFolder = folderList.find((folder) => String(folder.id) === folderValue);
+  const draft = useMemo(() => {
+    let found: AttemptSummary | null = null;
+    for (const record of draftQ.data ?? []) {
+      if (record.set_id !== sid || record.status !== "in_progress" || record.mode !== "exam") continue;
+      if (!found) { found = record; continue; }
+      const at = record.last_saved_at ?? record.started_at;
+      const prev = found.last_saved_at ?? found.started_at;
+      if (at > prev || (at === prev && record.id > found.id)) found = record;
+    }
+    return found;
+  }, [draftQ.data, sid]);
+  const practiceSet = useMemo(
+    () =>
+      setQ.data
+        ? {
+            id: setQ.data.id,
+            title: setQ.data.title,
+            duration_minutes: setQ.data.duration_minutes,
+            question_count: setQ.data.question_count,
+            total_points: setQ.data.total_points,
+          }
+        : null,
+    [setQ.data],
+  );
   const focusQuestion = useMemo(
     () => (deepQid && setQ.data ? setQ.data.questions.find((q) => q.id === deepQid) : undefined),
     [deepQid, setQ.data],
   );
-  const totalSelected = selectedIds.size;
 
   useEffect(() => {
     setSetTagsOverride(null);
-    setSelectedIds(new Set());
     setExpandedIds(new Set());
+    setEditing(false);
+    setStartOpen(false);
     scrolledRef.current = "";
   }, [sid]);
 
@@ -390,6 +416,7 @@ export default function AnswersPage() {
     await Promise.all([
       qc.invalidateQueries({ queryKey: ["set", sid] }),
       qc.invalidateQueries({ queryKey: ["sets"] }),
+      qc.invalidateQueries({ queryKey: ["bank"] }),
       qc.invalidateQueries({ queryKey: ["records"] }),
     ]);
   }
@@ -460,6 +487,20 @@ export default function AnswersPage() {
     }
   }
 
+  async function saveQuestionAnswer(q: Question, answer: Record<string, any>) {
+    markSaving(q.id, "answer");
+    try {
+      await api.updateQuestion(q.id, undefined, undefined, undefined, answer);
+      await refreshQuestionViews();
+      toast.success("第 " + shortNo(q) + " 题 · 答案已保存");
+    } catch (e) {
+      toast.error("答案保存失败：" + errText(e));
+      throw e;
+    } finally {
+      markSaving(q.id, null);
+    }
+  }
+
   async function saveQuestionStem(q: Question, stem: string) {
     markSaving(q.id, "stem");
     try {
@@ -474,60 +515,33 @@ export default function AnswersPage() {
     }
   }
 
-  async function collectQuestion(q: Question) {
-    markSaving(q.id, "collect");
+  async function saveQuestionPoints(q: Question, points: number) {
+    markSaving(q.id, "points");
     try {
-      await api.collectMistakes([q.id], "answers");
-      void qc.invalidateQueries({ queryKey: ["mistakes"] });
-      void qc.invalidateQueries({ queryKey: ["stats"] });
-      toast.success("第 " + shortNo(q) + " 题已加入错题本");
+      await api.applyScorePlan(sid, [{ question_id: q.id, number: q.number, points, reason: "" }]);
+      await handleScoreApplied();
+      toast.success("分值已保存");
     } catch (e) {
-      toast.error("加入错题本失败：" + errText(e));
+      toast.error("分值保存失败：" + errText(e));
       throw e;
     } finally {
       markSaving(q.id, null);
     }
   }
 
-  async function collectSelected() {
-    const ids = allQuestions.filter((q) => selectedIds.has(q.id)).map((q) => q.id);
-    if (!ids.length) return;
-    setCollecting(true);
+  async function collectQuestion(q: Question) {
+    markSaving(q.id, "collect");
     try {
-      await api.collectMistakes(ids, "answers");
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["mistakes"] }),
-        qc.invalidateQueries({ queryKey: ["stats"] }),
-      ]);
-      setSelectedIds(new Set());
-      toast.success("已把 " + ids.length + " 道题写入错题本");
+      await api.collectMistakes([q.id], "answers");
+      void qc.invalidateQueries({ queryKey: ["mistakes"] });
+      void qc.invalidateQueries({ queryKey: ["stats"] });
+      toast.success("第 " + shortNo(q) + " 题已加入复练清单");
     } catch (e) {
-      toast.error("批量写入错题本失败：" + errText(e));
+      toast.error("加入复练清单失败：" + errText(e));
+      throw e;
     } finally {
-      setCollecting(false);
+      markSaving(q.id, null);
     }
-  }
-
-  function toggleSelect(id: number) {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }
-
-  function toggleSectionSelect(sectionId: number) {
-    const questions = groups.find((group) => group.section.id === sectionId)?.questions ?? [];
-    const all = questions.length > 0 && questions.every((q) => selectedIds.has(q.id));
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      for (const q of questions) {
-        if (all) next.delete(q.id);
-        else next.add(q.id);
-      }
-      return next;
-    });
   }
 
   function focusQuestionRow(q: Question) {
@@ -586,6 +600,11 @@ export default function AnswersPage() {
     scrolledRef.current = "";
   }
 
+  function goBack() {
+    if (loc.key !== "default") nav(-1);
+    else nav("/bank");
+  }
+
   if (setQ.isLoading) {
     return (
       <main className="page org-page">
@@ -599,8 +618,8 @@ export default function AnswersPage() {
       <main className="page org-page">
         <div className="empty">
           <div>试卷载入失败：{errText(setQ.error)}</div>
-          <button type="button" className="btn btn-primary btn-sm org-error-act" onClick={() => nav("/bank")}>
-            返回题库
+          <button type="button" className="btn btn-primary btn-sm org-error-act" onClick={goBack}>
+            返回
           </button>
         </div>
       </main>
@@ -612,8 +631,8 @@ export default function AnswersPage() {
       <main className="page org-page">
         <div className="empty">
           <div>没有找到这份试卷。</div>
-          <button type="button" className="btn btn-primary btn-sm org-error-act" onClick={() => nav("/bank")}>
-            返回题库
+          <button type="button" className="btn btn-primary btn-sm org-error-act" onClick={goBack}>
+            返回
           </button>
         </div>
       </main>
@@ -621,22 +640,16 @@ export default function AnswersPage() {
   }
 
   const data = setQ.data;
-  const folderHint = folderBusy
-    ? "正在保存文件夹…"
-    : currentFolder
-      ? "已归入「" + currentFolder.name + "」，该文件夹共 " + currentFolder.setCount + " 份试卷。"
-      : folderValue
-        ? "已归入所选文件夹。"
-        : "未归入文件夹；可在题库左侧按文件夹筛选。";
+  const savedFolder = folderList.find((folder) => folder.id === data.folder_id) ?? null;
 
   return (
     <main className="page org-page">
       <div className="org-crumb no-print">
-        <button type="button" className="org-back" onClick={() => nav("/bank")}>
-          <ArrowLeft size={14} /> 返回题库
+        <button type="button" className="org-back" onClick={goBack}>
+          <ArrowLeft size={14} /> 返回
         </button>
         <span className="org-crumb-sep">/</span>
-        <span className="org-crumb-here">速查与整理</span>
+        <span className="org-crumb-here">试卷详情</span>
         <span className="org-crumb-set" title={data.title}>
           {data.title}
         </span>
@@ -644,7 +657,7 @@ export default function AnswersPage() {
 
       <div className="page-head org-page-head">
         <div>
-          <h1>速查与整理</h1>
+          <h1>试卷详情</h1>
           <div className="sub">
             共 {data.question_count} 题 · {groups.length} 个分区 · {data.total_points} 分
             {data.duration_minutes ? " · 建议 " + data.duration_minutes + " 分钟" : ""}
@@ -671,15 +684,42 @@ export default function AnswersPage() {
               <Rows3 size={14} /> 简要
             </button>
           </div>
-          <button type="button" className="btn" onClick={() => setAutoFiguresOpen(true)} disabled={!data.questions.length}>
-            <ScanSearch size={15} /> 自动分图
-          </button>
-          <button type="button" className="btn" onClick={() => window.print()}>
-            <Printer size={15} /> 打印
-          </button>
-          <button type="button" className="btn btn-primary" onClick={() => nav("/sets/" + data.id + "/exam")}>
-            <Play size={15} /> 整卷练习
-          </button>
+          {editing ? (
+            <>
+              <button type="button" className="btn" onClick={() => setAutoFiguresOpen(true)} disabled={!data.questions.length}>
+                <ScanSearch size={15} /> 自动分图
+              </button>
+              <button type="button" className="btn" onClick={() => setScorePlanOpen(true)} aria-haspopup="dialog">
+                <Sparkles size={15} /> AI 重新分配分值
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => setEditing(false)}>
+                <Check size={15} /> 完成编辑
+              </button>
+            </>
+          ) : (
+            <>
+              <button type="button" className="btn" onClick={() => window.print()}>
+                <Printer size={15} /> 打印
+              </button>
+              {draft ? (
+                <>
+                  <button type="button" className="btn" onClick={() => setStartOpen(true)}>
+                    <RotateCcw size={15} /> 重新开始
+                  </button>
+                  <button type="button" className="btn btn-primary" onClick={() => nav("/exam/" + draft.id)}>
+                    <Play size={15} /> 继续练习
+                  </button>
+                </>
+              ) : (
+                <button type="button" className="btn btn-primary" onClick={() => setStartOpen(true)} disabled={draftQ.isLoading}>
+                  <Play size={15} /> 开始整卷
+                </button>
+              )}
+              <button type="button" className="btn" onClick={() => setEditing(true)}>
+                <Pencil size={15} /> 编辑试卷
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -703,16 +743,6 @@ export default function AnswersPage() {
             <div className="org-stat">
               <b>{data.total_points}</b>
               <span>满分</span>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm org-score-open"
-                style={{ marginLeft: 2, padding: "0 7px", fontSize: 11.5, whiteSpace: "nowrap" }}
-                onClick={() => setScorePlanOpen(true)}
-                title="按目标总分让 AI 重新分配每题分值"
-                aria-haspopup="dialog"
-              >
-                <Sparkles size={12} /> 重新分配
-              </button>
             </div>
             <div className="org-stat">
               <b>{data.duration_minutes ?? "—"}</b>
@@ -723,107 +753,53 @@ export default function AnswersPage() {
         <div className="org-ov-side">
           <div className="org-ov-field">
             <div className="org-ov-label">试卷标签</div>
-            <TagEditor tags={setTags} onSave={saveSetTags} busy={setSaving} large tagMap={tagMap} />
-            <div className="org-ov-hint">回车添加，点 × 删除；保存后可在题库按标签筛选。</div>
+            {editing ? (
+              <TagEditor tags={setTags} onSave={saveSetTags} busy={setSaving} large tagMap={tagMap} />
+            ) : setTags.length ? (
+              <TagChips tags={setTags} tagMap={tagMap} mode="grouped" />
+            ) : (
+              <span style={{ color: "var(--text-3)", fontSize: 12.5 }}>未添加标签</span>
+            )}
           </div>
           <div className="org-ov-field">
-            <label className="org-ov-label" htmlFor="org-folder-select">
-              文件夹
-            </label>
-            <div className="org-folder-wrap">
-              <FolderIcon size={15} className="org-folder-ico" aria-hidden="true" />
-              <select
-                id="org-folder-select"
-                className="org-folder-select"
-                value={folderValue}
-                onChange={(e) => void saveFolder(e.target.value)}
-                disabled={folderBusy || foldersQ.isLoading}
-              >
-                <option value="">未归类</option>
-                {folderList.map((folder) => (
-                  <option value={folder.id} key={folder.id}>
-                    {"— ".repeat(folder.depth) + folder.name + "（" + folder.setCount + "）"}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown size={14} className="org-folder-arrow" aria-hidden="true" />
-            </div>
-            <div className="org-ov-hint">{folderHint}</div>
+            {editing ? (
+              <>
+                <label className="org-ov-label" htmlFor="org-folder-select">
+                  文件夹
+                </label>
+                <div className="org-folder-wrap">
+                  <FolderIcon size={15} className="org-folder-ico" aria-hidden="true" />
+                  <select
+                    id="org-folder-select"
+                    className="org-folder-select"
+                    value={folderValue}
+                    onChange={(e) => void saveFolder(e.target.value)}
+                    disabled={folderBusy || foldersQ.isLoading}
+                  >
+                    <option value="">未归类</option>
+                    {folderList.map((folder) => (
+                      <option value={folder.id} key={folder.id}>
+                        {"— ".repeat(folder.depth) + folder.name + "（" + folder.setCount + "）"}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown size={14} className="org-folder-arrow" aria-hidden="true" />
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="org-ov-label">文件夹</div>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 7, minHeight: 32, color: "var(--text-2)", fontSize: 13, fontWeight: 600 }}>
+                  <FolderIcon size={15} style={{ color: "var(--text-3)" }} aria-hidden="true" />
+                  <span>{savedFolder?.name ?? "未归类"}</span>
+                </div>
+              </>
+            )}
           </div>
         </div>
       </section>
 
-      <div className="org-workspace">
-        <aside className="org-selectrail no-print" aria-label="勾选题号">
-          <div className="org-rail-head">
-            <span className="org-rail-title">
-              <ListChecks size={14} aria-hidden="true" /> 勾选题号
-            </span>
-            <span className="org-rail-count">
-              {totalSelected}/{allQuestions.length}
-            </span>
-          </div>
-          <div className="org-rail-body">
-            {groups.map((group, index) => {
-              const allSelected = group.questions.length > 0 && group.questions.every((q) => selectedIds.has(q.id));
-              return (
-                <div className="org-rail-group" key={group.section.id}>
-                  <div className="org-rail-gtitle">
-                    <span className="org-rail-gno">{String(index + 1).padStart(2, "0")}</span>
-                    <span className="org-rail-gname" title={group.section.title}>
-                      {sectionLabel(group.section)}
-                    </span>
-                    <button
-                      type="button"
-                      className="org-rail-all"
-                      onClick={() => toggleSectionSelect(group.section.id)}
-                      title={allSelected ? "取消本区勾选" : "勾选本区"}
-                    >
-                      {allSelected ? "取消" : "全选"}
-                    </button>
-                  </div>
-                  <div className="org-rail-nums">
-                    {group.questions.map((q) => {
-                      const on = selectedIds.has(q.id);
-                      return (
-                        <button
-                          type="button"
-                          className={"org-rail-num" + (on ? " is-on" : "")}
-                          key={q.id}
-                          aria-pressed={on}
-                          aria-label={"第 " + shortNo(q) + " 题" + (on ? "，已勾选" : "")}
-                          title={"勾选第 " + shortNo(q) + " 题"}
-                          onClick={() => toggleSelect(q.id)}
-                        >
-                          {shortNo(q)}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-          <div className="org-rail-foot">
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => setSelectedIds(new Set())}
-              disabled={!totalSelected || collecting}
-            >
-              <Minus size={13} /> 清空
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => void collectSelected()}
-              disabled={!totalSelected || collecting}
-            >
-              <BookmarkPlus size={13} /> {collecting ? "写入中…" : "写错题本" + (totalSelected ? "（" + totalSelected + "）" : "")}
-            </button>
-          </div>
-        </aside>
-
+      <div className="org-workspace" style={{ gridTemplateColumns: "minmax(0, 1fr)" }}>
         <div className="org-content">
           <nav className="org-index no-print" aria-label="分区速览">
             <div className="org-index-inner">
@@ -869,37 +845,35 @@ export default function AnswersPage() {
                 showAnswer
                 currentId={deepQid || null}
                 flashId={flashId}
-                selectedIds={selectedIds}
                 renderQuestion={(q) => (
                   <PaperQuestion
                     q={q}
                     current={deepQid === q.id}
                     flash={flashId === q.id}
-                    selected={selectedIds.has(q.id)}
                     showAnswer
                     answer={<AnswerNote q={q} />}
                     action={
-                      <div className="org-q-tools no-print">
-                        <SelectButton
-                          selected={selectedIds.has(q.id)}
-                          onToggle={() => toggleSelect(q.id)}
-                          label="勾选题目"
-                        />
-                        <label className="org-type-wrap" title="修改题型">
-                          <ListFilter size={12} className="org-type-ico" aria-hidden="true" />
-                          <QTypeSelect
-                            q={q}
-                            disabled={Boolean(savingMap[q.id])}
-                            onSave={(qtype) => saveQuestionType(q, qtype)}
-                          />
-                          <ChevronDown size={12} className="org-type-arrow" aria-hidden="true" />
-                        </label>
-                      </div>
+                      editing ? (
+                        <div className="org-q-tools no-print" style={{ flexWrap: "wrap", justifyContent: "flex-end" }}>
+                          <label className="org-type-wrap" title="修改题型">
+                            <ListFilter size={12} className="org-type-ico" aria-hidden="true" />
+                            <QTypeSelect
+                              q={q}
+                              disabled={Boolean(savingMap[q.id])}
+                              onSave={(qtype) => saveQuestionType(q, qtype)}
+                            />
+                            <ChevronDown size={12} className="org-type-arrow" aria-hidden="true" />
+                          </label>
+                          <EditAnswerButton q={q} disabled={Boolean(savingMap[q.id])} onSave={(answer) => saveQuestionAnswer(q, answer)} />
+                          <PointsEditor q={q} disabled={Boolean(savingMap[q.id])} onSave={(points) => saveQuestionPoints(q, points)} />
+                        </div>
+                      ) : undefined
                     }
                     footer={
                       <QuestionFooter
                         q={q}
                         tagMap={tagMap}
+                        editing={editing}
                         saving={savingMap[q.id]}
                         onSaveTags={(tags) => saveQuestionTags(q, tags)}
                         onAddImage={(stem) => saveQuestionStem(q, stem)}
@@ -912,14 +886,15 @@ export default function AnswersPage() {
                   <MergedAnswer
                     q={q}
                     flash={flashId === q.id}
-                    selected={selectedIds.has(q.id)}
                     tagMap={tagMap}
                     saving={savingMap[q.id]}
-                    onToggleSelect={() => toggleSelect(q.id)}
+                    editing={editing}
                     onSaveTags={(tags) => saveQuestionTags(q, tags)}
                     onSaveType={(qtype) => saveQuestionType(q, qtype)}
+                    onSaveAnswer={(answer) => saveQuestionAnswer(q, answer)}
                     onAddImage={(stem) => saveQuestionStem(q, stem)}
                     onCollect={() => collectQuestion(q)}
+                    onSavePoints={(points) => saveQuestionPoints(q, points)}
                   />
                 )}
               />
@@ -947,9 +922,9 @@ export default function AnswersPage() {
                         q={q}
                         tagMap={tagMap}
                         expanded={expandedIds.has(q.id)}
-                        selected={selectedIds.has(q.id)}
                         flash={flashId === q.id}
                         saving={savingMap[q.id]}
+                        editing={editing}
                         onToggleExpand={() => {
                           setExpandedIds((prev) => {
                             const next = new Set(prev);
@@ -959,11 +934,12 @@ export default function AnswersPage() {
                           });
                         }}
                         onFocus={() => focusQuestionRow(q)}
-                        onToggleSelect={() => toggleSelect(q.id)}
                         onSaveTags={(tags) => saveQuestionTags(q, tags)}
                         onSaveType={(qtype) => saveQuestionType(q, qtype)}
+                        onSaveAnswer={(answer) => saveQuestionAnswer(q, answer)}
                         onAddImage={(stem) => saveQuestionStem(q, stem)}
                         onCollect={() => collectQuestion(q)}
+                        onSavePoints={(points) => saveQuestionPoints(q, points)}
                       />
                     ))}
                   </div>
@@ -975,12 +951,24 @@ export default function AnswersPage() {
           <footer className="org-footer">
             <span>{data.title}</span>
             <span>
-              共 {data.question_count} 题 · 答案与解析仅供参考
+              共 {data.question_count} 题
               {mode === "detailed" ? " · 原卷模式" : " · 简要模式"}
             </span>
           </footer>
         </div>
       </div>
+
+      <StartPracticeDialog
+        open={startOpen}
+        set={practiceSet}
+        draft={draft}
+        onClose={() => setStartOpen(false)}
+        onStarted={(attemptId) => {
+          setStartOpen(false);
+          void qc.invalidateQueries({ queryKey: ["records"] });
+          nav("/exam/" + attemptId);
+        }}
+      />
 
       <ScorePlanDialog
         open={scorePlanOpen}
@@ -997,21 +985,6 @@ export default function AnswersPage() {
         onApplied={refreshQuestionViews}
       />
     </main>
-  );
-}
-
-function SelectButton({ selected, onToggle, label }: { selected: boolean; onToggle: () => void; label: string }) {
-  return (
-    <button
-      type="button"
-      className={"org-check" + (selected ? " is-on" : "")}
-      onClick={onToggle}
-      aria-pressed={selected}
-      aria-label={label}
-      title={selected ? "取消勾选" : "勾选"}
-    >
-      {selected ? <CheckSquare size={15} /> : <Square size={15} />}
-    </button>
   );
 }
 
@@ -1046,6 +1019,88 @@ function QTypeSelect({ q, disabled, onSave }: { q: Question; disabled: boolean; 
         </option>
       ))}
     </select>
+  );
+}
+
+function EditAnswerButton({
+  q,
+  disabled,
+  onSave,
+}: {
+  q: Question;
+  disabled: boolean;
+  onSave: (answer: Record<string, any>) => Promise<void>;
+}) {
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState("{}");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  function start() {
+    setDraft(JSON.stringify(q.answer ?? {}, null, 2));
+    setErr("");
+    setOpen(true);
+  }
+
+  async function submit() {
+    try {
+      const parsed = JSON.parse(draft);
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+        throw new Error("答案需要是 JSON 对象，例如 {\"kind\":\"choice\",\"correct\":[\"A\"]}");
+      }
+      setBusy(true);
+      await onSave(parsed);
+      setOpen(false);
+    } catch (e) {
+      setErr(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className="btn no-print"
+        style={{ padding: "4px 8px", fontSize: 12 }}
+        onClick={(e) => {
+          e.stopPropagation();
+          start();
+        }}
+        disabled={disabled}
+        title="编辑这道题的参考答案（JSON）"
+      >
+        编辑答案
+      </button>
+      <Modal
+        open={open}
+        onClose={() => {
+          if (!busy) setOpen(false);
+        }}
+        title={"编辑第 " + shortNo(q) + " 题的答案"}
+        width={540}
+      >
+        <div className="small muted" style={{ marginBottom: 8, lineHeight: 1.7 }}>
+          当前题型：{QTYPE_LABEL[q.qtype] ?? q.qtype}。按导入规范填写答案 JSON；改题型有歧义时，先在这里确认新答案再改题型。
+        </div>
+        <textarea
+          className="input"
+          style={{ width: "100%", minHeight: 190, fontFamily: "ui-monospace, monospace", whiteSpace: "pre" }}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          spellCheck={false}
+          aria-label="答案 JSON"
+        />
+        {err ? <div className="small" style={{ color: "var(--bad)", marginTop: 8 }}>{err}</div> : null}
+        <div className="form-actions" style={{ marginTop: 14 }}>
+          <button type="button" className="btn" onClick={() => setOpen(false)} disabled={busy}>取消</button>
+          <button type="button" className="btn btn-primary" onClick={() => void submit()} disabled={busy}>
+            {busy ? "保存中…" : "保存答案"}
+          </button>
+        </div>
+      </Modal>
+    </>
   );
 }
 
@@ -1116,10 +1171,12 @@ function CollectButton({ disabled, onCollect }: { disabled: boolean; onCollect: 
       }}
       disabled={disabled}
       aria-pressed={collected}
-      aria-label={collected ? "已加入错题本" : "加入错题本"}
-      title={collected ? "已加入错题本" : "加入错题本"}
+      aria-label={collected ? "已加入复练" : "加入复练"}
+      title={collected ? "已加入复练" : "加入复练"}
+      style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 5, width: "auto", height: 30, padding: "0 10px", borderRadius: 999, fontSize: 11.5, fontWeight: 650, whiteSpace: "nowrap" }}
     >
-      {collected ? <Check size={15} /> : <BookmarkPlus size={15} />}
+      {collected ? <Check size={14} /> : <BookmarkPlus size={14} />}
+      <span>{collected ? "已加入复练" : "加入复练"}</span>
     </button>
   );
 }
@@ -1266,18 +1323,27 @@ function TagStrip({
   saving,
   onSaveTags,
   compact,
+  editable = true,
 }: {
   q: Question;
   tagMap: TagMap;
   saving?: string;
   onSaveTags: (tags: string[]) => Promise<void>;
   compact?: boolean;
+  editable?: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   const busy = saving === "tags";
+
+  useEffect(() => {
+    if (!editable) setEditing(false);
+  }, [editable]);
+
   return (
     <div className={"org-tagstrip" + (compact ? " is-compact" : "")}>
-      {editing ? (
+      {!editable ? (
+        <TagChips tags={q.tags} tagMap={tagMap} mode={compact ? "plain" : "grouped"} max={compact ? 2 : 6} />
+      ) : editing ? (
         <div className="org-tagstrip-edit">
           <TagEditor tags={q.tags} onSave={onSaveTags} busy={busy} compact tagMap={tagMap} autoClose={false} />
           <button type="button" className="org-tagstrip-done no-print" onClick={() => setEditing(false)}>
@@ -1311,6 +1377,7 @@ function TagStrip({
 function QuestionFooter({
   q,
   tagMap,
+  editing,
   saving,
   onSaveTags,
   onAddImage,
@@ -1318,6 +1385,7 @@ function QuestionFooter({
 }: {
   q: Question;
   tagMap: TagMap;
+  editing: boolean;
   saving?: string;
   onSaveTags: (tags: string[]) => Promise<void>;
   onAddImage: (stem: string) => Promise<void>;
@@ -1325,12 +1393,75 @@ function QuestionFooter({
 }) {
   return (
     <>
-      <TagStrip q={q} tagMap={tagMap} saving={saving} onSaveTags={onSaveTags} />
+      <TagStrip q={q} tagMap={tagMap} saving={saving} onSaveTags={onSaveTags} editable={editing} />
       <span className="org-q-foot-actions no-print">
-        <ImageButton stem={q.stem} disabled={Boolean(saving)} onAdd={onAddImage} />
-        <CollectButton disabled={Boolean(saving)} onCollect={onCollect} />
+        {editing ? (
+          <ImageButton stem={q.stem} disabled={Boolean(saving)} onAdd={onAddImage} />
+        ) : (
+          <CollectButton disabled={Boolean(saving)} onCollect={onCollect} />
+        )}
       </span>
     </>
+  );
+}
+
+function PointsEditor({ q, disabled, onSave }: { q: Question; disabled: boolean; onSave: (points: number) => Promise<void> }) {
+  const [value, setValue] = useState(String(q.points));
+  const [busy, setBusy] = useState(false);
+  const savingRef = useRef(false);
+  const locked = busy || disabled;
+
+  useEffect(() => {
+    setValue(String(q.points));
+  }, [q.points]);
+
+  async function commit() {
+    if (savingRef.current || disabled) return;
+    const next = Number(value.trim());
+    if (!Number.isInteger(next) || next < 1 || next > 10000) {
+      toast.error("分值需要是 1–10000 之间的整数");
+      setValue(String(q.points));
+      return;
+    }
+    if (next === q.points) {
+      setValue(String(q.points));
+      return;
+    }
+    savingRef.current = true;
+    setBusy(true);
+    try {
+      await onSave(next);
+    } catch {
+      setValue(String(q.points));
+    } finally {
+      savingRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  return (
+    <label className="org-type-wrap" title="修改分值" style={{ gap: 3, padding: "0 8px 0 6px" }}>
+      <input
+        className="org-type-select"
+        type="number"
+        min={1}
+        max={10000}
+        step={1}
+        value={value}
+        disabled={locked}
+        onChange={(e) => setValue(e.target.value)}
+        onBlur={() => void commit()}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            void commit();
+          }
+        }}
+        aria-label={"第 " + shortNo(q) + " 题分值"}
+        style={{ width: 44, padding: 0, textAlign: "right", cursor: "text", fontVariantNumeric: "tabular-nums" }}
+      />
+      <span style={{ fontSize: 11.5, fontWeight: 650, color: "var(--text-3)" }}>分</span>
+    </label>
   );
 }
 
@@ -1462,14 +1593,10 @@ function ScorePlanDialog({
       onClose={() => {
         if (!locked) onClose();
       }}
-      title="重新分配分值"
+      title="AI 重新分配分值"
       width={720}
     >
       <div style={{ display: "grid", gap: 14 }}>
-        <p className="small muted" style={{ margin: 0, lineHeight: 1.75 }}>
-          让 AI 按目标总分重排每题分值。确认应用后会改写这份试卷的题目分值，并按新分值重算进行中的练习。
-        </p>
-
         <div className="field">
           <label htmlFor="org-score-total">目标总分</label>
           <input
@@ -1483,7 +1610,6 @@ function ScorePlanDialog({
             disabled={locked}
             onChange={(e) => changeTotal(e.target.value)}
           />
-          <div className="small muted">可填 1–10000；AI 会按题型和题量分配，所有题分值之和等于目标总分。</div>
         </div>
 
         <div className="field">
@@ -1572,7 +1698,7 @@ function ScorePlanDialog({
                 {applying ? <Loader2 size={15} className="spin" /> : <Check size={15} />}
                 {applying ? "应用中…" : "应用分值"}
               </button>
-              <span className="small muted">应用后会改写题目分值，并按新分值重算进行中的练习。</span>
+              <span className="small muted">进行中的练习会按新分值重算。</span>
             </div>
           </div>
         ) : null}
@@ -1619,25 +1745,27 @@ function AnswerPanel({ q }: { q: Question }) {
 function MergedAnswer({
   q,
   flash,
-  selected,
   tagMap,
   saving,
-  onToggleSelect,
+  editing,
   onSaveTags,
   onSaveType,
+  onSaveAnswer,
   onAddImage,
   onCollect,
+  onSavePoints,
 }: {
   q: Question;
   flash: boolean;
-  selected: boolean;
   tagMap: TagMap;
   saving?: string;
-  onToggleSelect: () => void;
+  editing: boolean;
   onSaveTags: (tags: string[]) => Promise<void>;
   onSaveType: (qtype: QType) => Promise<void>;
+  onSaveAnswer: (answer: Record<string, any>) => Promise<void>;
   onAddImage: (stem: string) => Promise<void>;
   onCollect: () => Promise<void>;
+  onSavePoints: (points: number) => Promise<void>;
 }) {
   const info = answerInfo(q);
   const longRef = info.subjective && info.correct.length > 260;
@@ -1673,15 +1801,26 @@ function MergedAnswer({
         ) : null}
       </div>
       <div className="org-merged-tools no-print">
-        <SelectButton selected={selected} onToggle={onToggleSelect} label="勾选题目" />
-        <label className="org-type-wrap" title="修改题型">
-          <ListFilter size={12} className="org-type-ico" aria-hidden="true" />
-          <QTypeSelect q={q} disabled={Boolean(saving)} onSave={onSaveType} />
-          <ChevronDown size={12} className="org-type-arrow" aria-hidden="true" />
-        </label>
-        <TagStrip q={q} tagMap={tagMap} saving={saving} onSaveTags={onSaveTags} compact />
-        <ImageButton stem={q.stem} disabled={Boolean(saving)} onAdd={onAddImage} />
-        <CollectButton disabled={Boolean(saving)} onCollect={onCollect} />
+        {editing ? (
+          <>
+            <label className="org-type-wrap" title="修改题型">
+              <ListFilter size={12} className="org-type-ico" aria-hidden="true" />
+              <QTypeSelect q={q} disabled={Boolean(saving)} onSave={onSaveType} />
+              <ChevronDown size={12} className="org-type-arrow" aria-hidden="true" />
+            </label>
+            <EditAnswerButton q={q} disabled={Boolean(saving)} onSave={onSaveAnswer} />
+            <PointsEditor q={q} disabled={Boolean(saving)} onSave={onSavePoints} />
+            <TagStrip q={q} tagMap={tagMap} saving={saving} onSaveTags={onSaveTags} compact />
+            <ImageButton stem={q.stem} disabled={Boolean(saving)} onAdd={onAddImage} />
+          </>
+        ) : (
+          <>
+            {q.tags.length ? (
+              <TagStrip q={q} tagMap={tagMap} saving={saving} onSaveTags={onSaveTags} compact editable={false} />
+            ) : null}
+            <CollectButton disabled={Boolean(saving)} onCollect={onCollect} />
+          </>
+        )}
       </div>
     </div>
   );
@@ -1691,30 +1830,32 @@ function BriefRow({
   q,
   tagMap,
   expanded,
-  selected,
   flash,
   saving,
+  editing,
   onToggleExpand,
   onFocus,
-  onToggleSelect,
   onSaveTags,
   onSaveType,
+  onSaveAnswer,
   onAddImage,
   onCollect,
+  onSavePoints,
 }: {
   q: Question;
   tagMap: TagMap;
   expanded: boolean;
-  selected: boolean;
   flash: boolean;
   saving?: string;
+  editing: boolean;
   onToggleExpand: () => void;
   onFocus: () => void;
-  onToggleSelect: () => void;
   onSaveTags: (tags: string[]) => Promise<void>;
   onSaveType: (qtype: QType) => Promise<void>;
+  onSaveAnswer: (answer: Record<string, any>) => Promise<void>;
   onAddImage: (stem: string) => Promise<void>;
   onCollect: () => Promise<void>;
+  onSavePoints: (points: number) => Promise<void>;
 }) {
   const info = answerInfo(q);
   const showOptions = q.options.length > 0 && q.qtype !== "cloze";
@@ -1725,19 +1866,6 @@ function BriefRow({
       id={"org-q-" + q.id}
     >
       <div className="org-brow-main" onClick={onToggleExpand}>
-        <button
-          type="button"
-          className={"org-check" + (selected ? " is-on" : "")}
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleSelect();
-          }}
-          aria-pressed={selected}
-          aria-label={selected ? "取消勾选第 " + shortNo(q) + " 题" : "勾选第 " + shortNo(q) + " 题"}
-          title={selected ? "取消勾选" : "勾选"}
-        >
-          {selected ? <CheckSquare size={15} /> : <Square size={15} />}
-        </button>
         <button
           type="button"
           className="org-brow-no"
@@ -1789,16 +1917,26 @@ function BriefRow({
             </div>
           ) : null}
           <AnswerPanel q={q} />
-          <div className="org-brow-tools no-print">
-            <label className="org-type-wrap" title="修改题型">
-              <ListFilter size={12} className="org-type-ico" aria-hidden="true" />
-              <QTypeSelect q={q} disabled={Boolean(saving)} onSave={onSaveType} />
-              <ChevronDown size={12} className="org-type-arrow" aria-hidden="true" />
-            </label>
-            <ImageButton stem={q.stem} disabled={Boolean(saving)} onAdd={onAddImage} />
-            <CollectButton disabled={Boolean(saving)} onCollect={onCollect} />
-          </div>
-          <TagStrip q={q} tagMap={tagMap} saving={saving} onSaveTags={onSaveTags} />
+          {editing ? (
+            <>
+              <div className="org-brow-tools no-print">
+                <label className="org-type-wrap" title="修改题型">
+                  <ListFilter size={12} className="org-type-ico" aria-hidden="true" />
+                  <QTypeSelect q={q} disabled={Boolean(saving)} onSave={onSaveType} />
+                  <ChevronDown size={12} className="org-type-arrow" aria-hidden="true" />
+                </label>
+                <EditAnswerButton q={q} disabled={Boolean(saving)} onSave={onSaveAnswer} />
+                <PointsEditor q={q} disabled={Boolean(saving)} onSave={onSavePoints} />
+                <ImageButton stem={q.stem} disabled={Boolean(saving)} onAdd={onAddImage} />
+              </div>
+              <TagStrip q={q} tagMap={tagMap} saving={saving} onSaveTags={onSaveTags} />
+            </>
+          ) : (
+            <div className="org-brow-tools no-print">
+              <TagStrip q={q} tagMap={tagMap} saving={saving} onSaveTags={onSaveTags} editable={false} />
+              <CollectButton disabled={Boolean(saving)} onCollect={onCollect} />
+            </div>
+          )}
         </div>
       ) : null}
     </article>

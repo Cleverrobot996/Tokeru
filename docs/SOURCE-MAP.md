@@ -40,7 +40,9 @@ Tokeru/
 │  │  ├─ types.ts               # 前后端共享 TS 类型
 │  │  ├─ pdf.ts                 # PDF 文本提取；自动分图的页面渲染/裁剪
 │  │  ├─ importPrompt.ts        # 从 shared/import-spec.md 读取的 9 题型清洗提示词
-│  │  ├─ labels.ts              # 题型/状态中文标签
+│  │  ├─ labels.ts              # 题型/状态中文标签、本地日期边界
+│  │  ├─ attemptState.ts        # 作答结果统一状态（未答/待评/零分/部分/满分）
+│  │  ├─ autoSubmit.ts          # 到期自动交卷失败后的退避重试调度
 │  │  ├─ paper.ts               # 排版配置、字体注册、localStorage
 │  │  ├─ richText.ts            # 题干富文本：KaTeX/GFM 表格/图片白名单
 │  │  └─ theme.tsx              # 主题色/明暗
@@ -122,7 +124,7 @@ Tokeru/
 - **AnswersPage**：`get_set` 拿整卷；详细/简要切换（sessionStorage `tokeru.answers.mode`）；详细用 `PaperDoc` 原卷 + `.paper-answer-key` 答案条，简要为分区题目列表点击展开；题号索引、标签/题型/文件夹编辑、加入错题本、打印、整卷练习；顶部「自动分图」挂 `AutoFigures`；每题右侧「添加题图」走单图上传。
 - **ResultPage**：`get_attempt` + 题号总览 + 你的答案/正确答案对照 + 自评 + AI 讲解；批量收错题。
 - **ImportPage**：单一程序入口，支持拖入/选择 PDF/MD/TXT/JSON 或粘贴 Markdown，材料旁常驻「复制提示词」；非规范材料只提示重新上传或把提示词交给外部 AI/MCP Agent，不再在应用内清洗；后续 `preview_import` 校验、`confirm_import` 写库、`undo_import(batchId)` 撤销。
-- **SettingsPage**：AI 提供商/Key/模型/多模态模型/视觉地址/获取模型；三个场景分别控制思考模式；「测试连接」「测试视觉模型」直接用未保存表单值调 `ai_test`；「MCP 连接」卡片控制开关/端口/只读/Token，并可复制客户端 JSON；主题色 5 套、明暗、计时预设、排版、备份与恢复；备份列表可恢复 13 张表，备份文件不含 Key/Token。
+- **SettingsPage**：AI 提供商/Key/模型/多模态模型/视觉地址/获取模型；三个场景分别控制思考模式；「测试连接」「测试视觉模型」直接用未保存表单值调 `ai_test`；「MCP 连接」卡片控制开关/端口/只读/Token，并可复制客户端 JSON；主题色 5 套、明暗、计时预设、排版、备份与恢复；备份列表可恢复题库、快照等业务表，备份文件不含 Key/Token；恢复前暂存并检查音频，数据库与文件任一步失败整体回滚，成功后再刷新界面状态。
 
 ## 6. 自动分图（速查页保留）
 
@@ -148,7 +150,7 @@ Tokeru/
 - `ImportPage` 是单一程序入口：拖入/选择 PDF/MD/TXT/JSON 或粘贴 Markdown；PDF 只提取文本（上限 **100 MB / 50 页**），不渲染页面、不做视觉识别；复制/预览提示词即使材料为空也启用。
 - 非规范材料只提示重新上传或把提示词交给外部 AI/MCP Agent；内置 AI 不参与导入清洗。
 - `preview_import` 在 Rust 里解析 JSON、校验题型/答案/分区、生成 warning；`confirm_import` 事务写库并记 `import_batches`；`undo_import` 按批次撤销。
-- `grading.rs` 负责选项/判断题归一化：`"ACD"`、`"A,C"` 拆成独立选项，对/错/√/×/true/false 统一成 T/F；填空折叠大小写、标点、空格。主观题可 `self_grade`，也可走 `ai_plan_scores` / `ai_grade_attempt`；AI 判卷按题目 ID 匹配，部分得分不再记为答错。
+- `grading.rs` 负责客观题判分：`"ACD"`、`"A,C"` 拆成独立选项，匹配题按空位顺序且保留重复选项；对/错/√/×/true/false 统一成 T/F。填空区分三类规则：纯数字/百分比与同单位数值按精确有理数比较；含运算符的数学式/不等式保留符号语义并统一 Unicode 等价写法；仅普通文字忽略大小写、句末标点与空白。主观题可 `self_grade`，也可走 `ai_plan_scores` / `ai_grade_attempt`；AI 判卷按题目 ID 匹配，写入时在事务内复检评分版本，请求期间产生的手工评分保留并在 `skipped` 反馈，部分得分不再记为答错。
 - `repo::list_bank` 支持关键词、标签多选、试卷、文件夹、题型、显示模式等筛选；返回 `BankResult`。
 - `src/lib/richText.ts` 是唯一渲染入口：原始 TeX 走 KaTeX（`$...$`、`$$...$$`、`\(...\)`、`\[...\]`），GFM 管道表格转 `<table>`，图片只允许 `data:image/...` 的 `<figure>`；KaTeX 结果不写回数据库，长公式横向滚动。
 
@@ -180,7 +182,7 @@ pnpm tauri build --bundles nsis
 
 ## 11. 已知限制 / 易踩坑
 
-- 前端有 6 个单元测试（`src/lib/richText.test.ts`，`pnpm test` 运行），覆盖行内/块级公式、GFM 表格、单元格公式与纯数字公式；页面与裁剪仍靠手动验证。
+- 前端单元测试由 `pnpm test` 运行：`richText.test.ts` 覆盖行内/块级公式、GFM 表格、单元格公式与纯数字公式；`attemptState.test.ts` 覆盖作答状态、本地日期边界；`autoSubmit.test.ts` 覆盖到期自动交卷失败重试、成功停止与卸载取消。页面与裁剪仍需人工或桌面冒烟验证。
 - 自动分图（速查与整理）的真实视觉模型未做验收；mock 只验证链路。
 - 题库详细模式中，合并后的材料题组没有逐题选择圈，可用「全选本卷/分区全选」或切到简要模式逐题选。
 - 速查/题库在 1024px 宽度下左侧题号栏会变成横向条，内部可横向滚动。
@@ -226,7 +228,7 @@ pnpm tauri build --bundles nsis
 - `db.rs`：新表 `tag_groups`/`tag_assignments`，播种学科/题型/难度三栏 + 旧标签按词典归类；`settings["tag_groups_seeded"]` 只播一次。
 - `repo.rs`：`list_tag_groups`、`tag_group_id_by_name`、`set_tag_group`；`list_tags` 填 group 字段。
 - `ai.rs`：`post_chat` 统一 HTTP；`complete(system,user,key,base,model,thinking)` 供测试/清洗/整理；`explain` 与 `vision_segment` 复用。
-- `commands.rs`：`ai_test`/`ai_complete`、标签栏 6 个命令、`delete_set`（事务删 answers→attempts→import_batches→sets）、`ai_vision_segment`。
+- `commands.rs`：`ai_test`/`ai_complete`、标签栏 6 个命令、`delete_set`（事务删 import_batches 与 sets 题库数据；练习记录与快照保留）、`ai_vision_segment`。
 - `main.rs`：首行 `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`，release 双击不弹控制台；`generate_handler!` 注册全部命令（4.0 起 54 个）。
 
 ### 13.4 3.4 的取舍/坑

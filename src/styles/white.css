@@ -1,0 +1,21 @@
+:root[data-theme="white"] {
+  color-scheme: light;
+  background: #ffffff;
+  --bg: #ffffff;
+  --bg-tint: #ffffff;
+  --surface: #ffffff;
+  --surface-2: #f7f7f8;
+  --surface-3: #ededf0;
+  --glass: rgba(255, 255, 255, 0.88);
+}
+
+:root[data-theme="white"] body::before {
+  background: none;
+}
+
+:root[data-theme="white"] .paper-card,
+:root[data-theme="white"] .cover,
+:root[data-theme="white"] .bk-set-card,
+:root[data-theme="white"] .paper-preview {
+  background: #ffffff;
+}

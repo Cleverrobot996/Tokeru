@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState } from "react";
 
-export type ThemeMode = "light" | "dark" | "system";
+export type ThemeMode = "light" | "white" | "dark" | "system";
 export type Accent = "violet" | "teal" | "amber" | "rose" | "slate";
 
 type ThemeState = {
@@ -14,7 +14,7 @@ const ThemeContext = createContext<ThemeState | null>(null);
 
 function initialTheme(): ThemeMode {
   const saved = localStorage.getItem("tokero.theme");
-  return saved === "light" || saved === "dark" || saved === "system" ? saved : "light";
+  return saved === "light" || saved === "white" || saved === "dark" || saved === "system" ? saved : "light";
 }
 
 function initialAccent(): Accent {
@@ -32,8 +32,8 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     const root = document.documentElement;
     root.dataset.accent = accent;
     const apply = () => {
-      const dark = theme === "dark" || (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
-      root.dataset.theme = dark ? "dark" : "light";
+      const resolved = theme === "system" ? (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : theme;
+      root.dataset.theme = resolved;
     };
     apply();
     const mq = window.matchMedia("(prefers-color-scheme: dark)");

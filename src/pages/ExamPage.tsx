@@ -28,6 +28,8 @@ import { PaperDoc, PaperQuestion, shortNo, shortSection, type PaperGroup } from 
 import { PaperSettings } from "../components/PaperSettings";
 import { ThemeMenu } from "../components/ThemeMenu";
 import { loadPaperStyle, paperCssVars, savePaperStyle, type PaperStyle } from "../lib/paper";
+import { startAutoSubmitLoop, type AutoSubmitProgress } from "../lib/autoSubmit";
+import { isValidCustomMinutes, isValidTimerLimit, MAX_TIMER_MINUTES } from "../lib/timer";
 
 const LAYOUT_KEY = "tokero.exam.layout.v1";
 const LEFT_MIN = 176;
@@ -63,9 +65,16 @@ export default function ExamPage() {
     if (creating.current) return;
     creating.current = true;
     const sid = Number(setId);
-    api
-      .resumeAttempt(sid, "exam")
-      .then((existing) => (existing ? existing : api.createAttempt({ setId: sid, mode: "exam", timeLimit: 0 })))
+    api.getSet(sid)
+      .then(async (set) => {
+        const existing = await api.resumeAttempt(sid, "exam");
+        return existing ?? api.createAttempt({
+          setId: sid,
+          mode: "exam",
+          title: set.title,
+          timeLimit: set.duration_minutes && set.duration_minutes > 0 ? Math.min(Math.round(set.duration_minutes), MAX_TIMER_MINUTES) : 0,
+        });
+      })
       .then((id) => {
         setAttemptId(id);
         nav("/exam/" + id, { replace: true });
@@ -97,8 +106,11 @@ function Workspace({ attemptId }: { attemptId: number }) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [answers, setAnswers] = useState<Record<number, string>>({});
   const answersRef = useRef<Record<number, string>>({});
-  const pending = useRef(new Map<number, string>());
+  type PendingSave = { raw: string; version: number };
+  const pending = useRef(new Map<number, PendingSave>());
   const saveTimer = useRef<number | null>(null);
+  const flushChain = useRef<Promise<boolean>>(Promise.resolve(true));
+  const versionSeq = useRef(0);
   const [saveState, setSaveState] = useState<SaveState>("idle");
   const [audioSrc, setAudioSrc] = useState("");
   const [audioBroken, setAudioBroken] = useState(false);
@@ -112,8 +124,11 @@ function Workspace({ attemptId }: { attemptId: number }) {
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const [remaining, setRemaining] = useState<number | null>(null);
-  const autoSubmitted = useRef(false);
+  const [deadlineMs, setDeadlineMs] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  // 到期后的自动交卷进度：一次失败不会结束循环，失败时会自动退避重试并锁定作答。
+  const [autoInfo, setAutoInfo] = useState<AutoSubmitProgress>({ phase: "waiting", failures: 0, retryInMs: null });
+  const timeUpRef = useRef(false);
   const [presets, setPresets] = useState<number[]>(DEFAULT_PRESETS);
   const [timerOpen, setTimerOpen] = useState(false);
   const [customMin, setCustomMin] = useState("");
@@ -187,54 +202,67 @@ function Workspace({ attemptId }: { attemptId: number }) {
     [groups],
   );
 
+  /* 所有保存都接到同一条串行队列上：同一题的版本号单调递增，交卷会等前面所有在途与待发保存全部成功。 */
   const flushSaves = useCallback(
-    async (silent = false): Promise<boolean> => {
+    (silent = false): Promise<boolean> => {
       if (saveTimer.current) {
         window.clearTimeout(saveTimer.current);
         saveTimer.current = null;
       }
-      if (!pending.current.size) return true;
-      const batch = Array.from(pending.current.entries());
-      pending.current.clear();
-      if (!silent) setSaveState("saving");
-      try {
-        await Promise.all(batch.map(([qid, raw]) => api.saveAnswer(attemptId, qid, raw)));
+      const run = async (): Promise<boolean> => {
+        if (!silent) setSaveState("saving");
+        while (pending.current.size) {
+          const batch = Array.from(pending.current.entries());
+          pending.current.clear();
+          try {
+            await Promise.all(batch.map(([qid, entry]) => api.saveAnswer(attemptId, qid, entry.raw, entry.version)));
+          } catch {
+            // 失败时只回填没有被更新作答覆盖的旧版本；更新的版本仍留在队列里。
+            for (const [qid, entry] of batch) {
+              const newer = pending.current.get(qid);
+              if (!newer || newer.version < entry.version) pending.current.set(qid, entry);
+            }
+            if (!silent) {
+              setSaveState("error");
+              toast.error("答案保存失败，请检查桌面服务");
+            }
+            return false;
+          }
+        }
         if (!silent) {
           setSaveState("saved");
           window.setTimeout(() => setSaveState((s) => (s === "saved" ? "idle" : s)), 1800);
         }
         return true;
-      } catch {
-        for (const [qid, raw] of batch) if (!pending.current.has(qid)) pending.current.set(qid, raw);
-        if (!silent) {
-          setSaveState("error");
-          toast.error("答案保存失败，请检查桌面服务");
-        }
-        return false;
-      }
+      };
+      const next = flushChain.current.catch(() => false).then(run);
+      flushChain.current = next;
+      return next;
     },
     [attemptId],
   );
 
-  const doSubmit = useCallback(async () => {
-    if (submittingRef.current) return;
+  const doSubmit = useCallback(async (quiet = false): Promise<boolean> => {
+    if (submittingRef.current) return false;
     submittingRef.current = true;
     setSubmitting(true);
     const saved = await flushSaves(true);
     if (!saved) {
       submittingRef.current = false;
       setSubmitting(false);
-      toast.error("还有答案未保存，已取消交卷");
-      return;
+      if (!quiet) toast.error("还有答案未保存，已取消交卷");
+      return false;
     }
     try {
       await api.submitAttempt(attemptId);
       toast.success("已交卷");
       nav("/attempts/" + attemptId, { replace: true });
+      return true;
     } catch (e) {
       submittingRef.current = false;
       setSubmitting(false);
-      toast.error("交卷失败：" + String(e));
+      if (!quiet) toast.error("交卷失败：" + String(e));
+      return false;
     }
   }, [attemptId, flushSaves, nav]);
 
@@ -248,13 +276,19 @@ function Workspace({ attemptId }: { attemptId: number }) {
       .getAttempt(attemptId)
       .then((a) => {
         if (!alive) return;
+        if (a.status === "submitted") {
+          nav("/attempts/" + attemptId, { replace: true });
+          return;
+        }
         const init: Record<number, string> = {};
         for (const q of a.questions) init[q.id] = q.answer_raw ?? "";
         answersRef.current = init;
         pending.current.clear();
+        versionSeq.current = Date.now() * 1000;
         setAnswers(init);
         setAttempt(a);
-        setRemaining(a.time_limit > 0 ? a.time_limit * 60 : null);
+        setDeadlineMs(a.timer_deadline_ms ?? null);
+        setNowMs(Date.now());
         const ordered = [...a.questions].sort((x, y) => x.number - y.number);
         setCurrentId(ordered[0] ? ordered[0].id : null);
       })
@@ -266,12 +300,22 @@ function Workspace({ attemptId }: { attemptId: number }) {
     };
   }, [attemptId]);
 
+  /* 听力音频优先用当前题目所在分区的独立音频，分区没写时回退到整卷音频。 */
+  const currentQuestion = attempt?.questions.find((q) => q.id === currentId) ?? attempt?.questions[0];
+  const currentSection = attempt?.sections.find((s) => s.id === currentQuestion?.section_id);
+  const audioFile = currentSection?.audio_file || attempt?.set?.audio_file || "";
+
   useEffect(() => {
-    const file = attempt?.set?.audio_file;
-    if (!file) return;
+    if (!audioFile) {
+      setAudioSrc("");
+      setAudioBroken(false);
+      return;
+    }
     let alive = true;
+    setAudioBroken(false);
+    setAudioSrc("");
     api
-      .assetUrl(file)
+      .assetUrl(audioFile)
       .then((url) => {
         if (alive) setAudioSrc(url);
       })
@@ -281,7 +325,7 @@ function Workspace({ attemptId }: { attemptId: number }) {
     return () => {
       alive = false;
     };
-  }, [attempt?.set?.audio_file]);
+  }, [audioFile]);
 
   useEffect(() => {
     let alive = true;
@@ -290,7 +334,7 @@ function Workspace({ attemptId }: { attemptId: number }) {
       .then((s) => {
         if (!alive) return;
         const list = Array.isArray(s.timer_presets)
-          ? s.timer_presets.filter((m) => Number.isFinite(m) && m > 0 && m <= 600)
+          ? s.timer_presets.filter((m) => Number.isFinite(m) && m > 0 && m <= MAX_TIMER_MINUTES)
           : DEFAULT_PRESETS;
         setPresets(Array.from(new Set(list)).sort((a, b) => a - b).slice(0, 8));
       })
@@ -376,22 +420,45 @@ function Workspace({ attemptId }: { attemptId: number }) {
     };
   }, [attempt]);
 
-  const counting = remaining != null && remaining > 0;
+  /* 剩余时间按持久化的截止时刻与真实时钟计算，不靠回调次数递减：页面节流、休眠或重启后依然准确。 */
+  const remaining = deadlineMs == null ? null : Math.max(0, Math.ceil((deadlineMs - nowMs) / 1000));
   useEffect(() => {
-    if (!counting) return;
-    const t = window.setInterval(() => {
-      setRemaining((v) => (v == null ? v : Math.max(0, v - 1)));
-    }, 1000);
-    return () => window.clearInterval(t);
-  }, [counting]);
+    if (deadlineMs == null) return;
+    setNowMs(Date.now());
+    let alive = true;
+    let timer = 0;
+    const tick = () => {
+      if (!alive) return;
+      const now = Date.now();
+      setNowMs(now);
+      if (now < deadlineMs) timer = window.setTimeout(tick, 250);
+    };
+    timer = window.setTimeout(tick, 250);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [deadlineMs]);
 
+  // 到期只触发一次循环，由调度器负责失败后继续重试；页面离开或恢复提交后清理定时器并忽略晚到回包。
+  const expired = remaining === 0;
+  timeUpRef.current = expired;
   useEffect(() => {
-    if (remaining == null || remaining > 0) return;
-    if (autoSubmitted.current) return;
-    autoSubmitted.current = true;
-    toast.message("倒计时结束，自动交卷");
-    void doSubmit();
-  }, [remaining, doSubmit]);
+    if (!expired) return;
+    setConfirmOpen(false);
+    setTimerOpen(false);
+    let failureNotified = false;
+    return startAutoSubmitLoop({
+      run: () => doSubmit(true),
+      onProgress: (progress) => {
+        setAutoInfo(progress);
+        if (!failureNotified && progress.phase === "waiting" && progress.failures === 1) {
+          failureNotified = true;
+          toast.error("倒计时结束，自动交卷未成功；作答已锁定，将自动重试。");
+        }
+      },
+    });
+  }, [expired, doSubmit]);
 
   useEffect(() => {
     if (!paperOpen) return;
@@ -427,14 +494,14 @@ function Workspace({ attemptId }: { attemptId: number }) {
 
   useEffect(() => {
     return () => {
-      if (saveTimer.current) window.clearTimeout(saveTimer.current);
-      if (pending.current.size) {
-        const batch = Array.from(pending.current.entries());
-        pending.current.clear();
-        for (const [qid, raw] of batch) void api.saveAnswer(attemptId, qid, raw).catch(() => undefined);
+      if (saveTimer.current) {
+        window.clearTimeout(saveTimer.current);
+        saveTimer.current = null;
       }
+      // 离开页面时走同一条串行队列把待发与在途保存全部刷完；失败会明确提示，不再静默丢弃。
+      void flushSaves(false);
     };
-  }, [attemptId]);
+  }, [attemptId, flushSaves]);
 
   useEffect(() => {
     const onResize = () => {
@@ -462,10 +529,14 @@ function Workspace({ attemptId }: { attemptId: number }) {
   }, []);
 
   function update(qid: number, raw: string) {
+    // 到点即锁定作答；即使自动交卷暂时失败，也不能借故障继续改答案。
+    if (submittingRef.current || timeUpRef.current) return;
     const next = { ...answersRef.current, [qid]: raw };
     answersRef.current = next;
     setAnswers(next);
-    pending.current.set(qid, raw);
+    // 版本号跨刷新保持单调：以毫秒时间戳为基数，每次作答更新递增。
+    versionSeq.current = Math.max(versionSeq.current + 1, Date.now() * 1000);
+    pending.current.set(qid, { raw, version: versionSeq.current });
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
       saveTimer.current = null;
@@ -486,14 +557,25 @@ function Workspace({ attemptId }: { attemptId: number }) {
     void api.saveSettings({ timer_presets: next }).catch(() => toast.error("计时预设保存失败"));
   }
 
-  function applyTimer(minutes: number, remember = false) {
+  async function applyTimer(minutes: number, remember = false) {
     const m = Math.round(minutes);
-    if (!Number.isFinite(m) || m < 0 || m > 600) {
-      toast.error("请输入 1-600 分钟");
+    if (!Number.isFinite(m) || !isValidTimerLimit(m)) {
+      toast.error("请输入 1-1440 分钟");
       return;
     }
-    autoSubmitted.current = false;
-    setRemaining(m > 0 ? m * 60 : null);
+    if (timeUpRef.current) {
+      toast.error("已到交卷时间，不能再修改倒计时。");
+      return;
+    }
+    try {
+      // 启动、修改、取消倒计时都落库，返回持久化的截止时刻。
+      const timer = await api.setAttemptTimer(attemptId, m);
+      setDeadlineMs(timer.timer_deadline_ms);
+      setNowMs(Date.now());
+    } catch (e) {
+      toast.error("计时保存失败：" + String(e));
+      return;
+    }
     setTimerOpen(false);
     setCustomMin("");
     if (m > 0) toast.success("倒计时 " + m + " 分钟");
@@ -511,11 +593,11 @@ function Workspace({ attemptId }: { attemptId: number }) {
   function applyCustom(e: FormEvent) {
     e.preventDefault();
     const m = Number(customMin);
-    if (!Number.isFinite(m) || m < 1 || m > 600) {
-      toast.error("请输入 1-600 之间的分钟数");
+    if (!Number.isFinite(m) || !isValidCustomMinutes(m)) {
+      toast.error("请输入 1-1440 之间的分钟数");
       return;
     }
-    applyTimer(m, true);
+    void applyTimer(m, true);
   }
 
   function toggleMark(qid: number) {
@@ -616,6 +698,10 @@ function Workspace({ attemptId }: { attemptId: number }) {
   }
 
   function goBack() {
+    if (expired) {
+      toast.message("倒计时已结束，正在自动交卷；交卷成功后再离开。");
+      return;
+    }
     if (window.history.length > 1) nav(-1);
     else nav("/");
   }
@@ -645,6 +731,10 @@ function Workspace({ attemptId }: { attemptId: number }) {
 
   const timerText = remaining == null ? "不限时" : fmtClock(remaining);
   const timerWarn = remaining != null && remaining <= 300;
+  const autoFailed = expired && autoInfo.phase === "waiting" && autoInfo.failures > 0;
+  const autoInFlight = submitting || autoInfo.phase === "submitting" || (expired && autoInfo.failures === 0);
+  const autoRetrySec = Math.max(1, Math.ceil((autoInfo.retryInMs ?? 0) / 1000));
+  const sheetLocked = expired || submitting;
   const saveLabel =
     saveState === "saving" ? "保存中…" : saveState === "saved" ? "已保存" : saveState === "error" ? "保存失败" : "自动保存";
 
@@ -678,7 +768,7 @@ function Workspace({ attemptId }: { attemptId: number }) {
           className="input"
           type="number"
           min={1}
-          max={600}
+          max={MAX_TIMER_MINUTES}
           step={1}
           placeholder="自定义分钟"
           value={customMin}
@@ -772,19 +862,52 @@ function Workspace({ attemptId }: { attemptId: number }) {
               data-open={timerOpen ? "true" : "false"}
               aria-haspopup="dialog"
               aria-expanded={timerOpen}
+              disabled={expired}
               onClick={() => setTimerOpen((v) => !v)}
-              title="设置倒计时"
+              title={expired ? "已到交卷时间，不能再修改倒计时" : "设置倒计时"}
             >
               <Clock3 size={14} />
               {timerText}
             </button>
             {timerOpen ? timerPopover : null}
           </div>
-          <Button variant="primary" size="sm" onClick={() => setConfirmOpen(true)} disabled={submitting}>
-            <Send size={14} /> {submitting ? "交卷中…" : "交卷"}
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => {
+              if (expired) void doSubmit();
+              else setConfirmOpen(true);
+            }}
+            disabled={submitting || (expired && !autoFailed)}
+          >
+            <Send size={14} /> {expired ? (autoFailed ? (submitting ? "重试中…" : "重试交卷") : "自动交卷中…") : submitting ? "交卷中…" : "交卷"}
           </Button>
         </div>
       </header>
+
+      {expired ? (
+        <div className={"exam-auto-banner" + (autoFailed ? " is-failed" : "")} role="alert">
+          <div className="exam-auto-copy">
+            <b>
+              {autoFailed
+                ? "倒计时结束，自动交卷暂未成功"
+                : autoInFlight && autoInfo.phase === "submitting"
+                  ? "倒计时结束，正在自动交卷…"
+                  : "倒计时结束，正在准备自动交卷…"}
+            </b>
+            <span>
+              {autoFailed
+                ? `作答已锁定，请保持应用开启；约 ${autoRetrySec} 秒后自动重试${autoInfo.failures > 1 ? `（已重试 ${autoInfo.failures - 1} 次）` : ""}。请检查磁盘空间或应用状态。`
+                : "作答已锁定，正在保存并提交全部答案，请不要关闭应用。"}
+            </span>
+          </div>
+          {autoFailed ? (
+            <Button size="sm" variant="soft" onClick={() => void doSubmit()} disabled={submitting}>
+              {submitting ? "重试中…" : "立即重试交卷"}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="exam-body" ref={bodyRef} style={{ gridTemplateColumns: gridCols.join(" ") }}>
         {layout.showLeft ? (
@@ -867,7 +990,7 @@ function Workspace({ attemptId }: { attemptId: number }) {
                 <Headphones size={15} /> 听力音频
               </span>
               {audioBroken ? (
-                <span className="exam-pop-hint">浏览器预览不含音频文件，桌面版可播放</span>
+                <span className="exam-pop-hint">音频文件缺失或无法播放：{audioFile}</span>
               ) : (
                 <audio controls preload="metadata" src={audioSrc} onError={() => setAudioBroken(true)} />
               )}
@@ -940,6 +1063,7 @@ function Workspace({ attemptId }: { attemptId: number }) {
                       current={currentId === q.id}
                       marked={marks.has(q.id)}
                       flash={sheetFlash === q.id}
+                      locked={sheetLocked}
                       onChange={(v) => update(q.id, v)}
                       onFocus={() => setCurrentId(q.id)}
                       onJump={() => jumpToPaper(q.id)}
@@ -985,12 +1109,14 @@ function AutoArea({
   onFocus,
   placeholder,
   minRows,
+  disabled,
 }: {
   value: string;
   onChange: (v: string) => void;
   onFocus: () => void;
   placeholder: string;
   minRows: number;
+  disabled: boolean;
 }) {
   const ref = useRef<HTMLTextAreaElement | null>(null);
   useLayoutEffect(() => {
@@ -1008,6 +1134,7 @@ function AutoArea({
       onChange={(e) => onChange(e.target.value)}
       onFocus={onFocus}
       placeholder={placeholder}
+      disabled={disabled}
     />
   );
 }
@@ -1018,6 +1145,7 @@ function SheetRow({
   current,
   marked,
   flash,
+  locked,
   onChange,
   onFocus,
   onJump,
@@ -1028,6 +1156,8 @@ function SheetRow({
   current: boolean;
   marked: boolean;
   flash: boolean;
+  /** 交卷中/到点后锁定作答控件：自动交卷失败也不允许继续修改，直到提交成功。 */
+  locked: boolean;
   onChange: (v: string) => void;
   onFocus: () => void;
   onJump: () => void;
@@ -1035,6 +1165,7 @@ function SheetRow({
 }) {
   const done = value.trim().length > 0;
   const multi = q.qtype === "choice_multi";
+  const tokenize = (raw: string) => raw.trim().split(/[,\s，]+/).filter(Boolean);
   const letters =
     q.options && q.options.length
       ? q.options.map((o) => o.key)
@@ -1043,7 +1174,43 @@ function SheetRow({
         : ["A", "B", "C", "D"];
   const chosen = new Set(value.split(/[,， ]+/).filter(Boolean));
   let control: ReactNode;
-  if (q.qtype === "choice_single" || q.qtype === "choice_multi" || q.qtype === "true_false" || q.qtype === "matching") {
+  if (q.qtype === "matching") {
+    // 匹配题按空位顺序判分：支持直接输入 B,D,A / BDA，也支持按顺序点击选项追加（允许重复选项）。
+    const append = (k: string) => {
+      const cur = value.trim().replace(/[,\s，]+$/, "");
+      onChange(cur ? cur + "," + k : k);
+    };
+    const tokens = value.trim() ? value.trim().split(/[,\s，]+/).filter(Boolean) : [];
+    control = (
+      <div className="sheet-match">
+        <input
+          className="sheet-line"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          onFocus={onFocus}
+          placeholder="按空位顺序填写，如 B,D,A"
+          aria-label="匹配题作答（按空位顺序）"
+          disabled={locked}
+        />
+        <div className="sheet-match-opts">
+          {letters.map((k) => (
+            <button
+              key={k}
+              type="button"
+              className="sheet-opt"
+              title={"在答案末尾追加 " + k}
+              onFocus={onFocus}
+              disabled={locked}
+              onClick={() => append(k)}
+            >
+              +{k}
+            </button>
+          ))}
+          {tokens.length ? <span className="exam-pop-hint">已填 {tokens.length} 空：{tokens.join(" → ")}</span> : null}
+        </div>
+      </div>
+    );
+  } else if (q.qtype === "choice_single" || q.qtype === "choice_multi" || q.qtype === "true_false") {
     control = (
       <div className="sheet-opts">
         {letters.map((k) => {
@@ -1055,6 +1222,7 @@ function SheetRow({
               className="sheet-opt"
               data-on={on ? "true" : "false"}
               aria-pressed={on}
+              disabled={locked}
               onFocus={onFocus}
               onClick={() => {
                 if (multi) {
@@ -1080,6 +1248,7 @@ function SheetRow({
         value={value}
         onChange={onChange}
         onFocus={onFocus}
+        disabled={locked}
         placeholder={q.qtype === "writing" ? "写正文…" : q.qtype === "dictation" ? "写下听写内容…" : "填写答案…"}
       />
     );
@@ -1090,6 +1259,7 @@ function SheetRow({
         value={value}
         onChange={(e) => onChange(e.target.value)}
         onFocus={onFocus}
+        disabled={locked}
         placeholder={q.qtype === "cloze" ? "填字母" : "填写答案"}
       />
     );
@@ -1114,6 +1284,7 @@ function SheetRow({
         type="button"
         className="sheet-flag"
         aria-pressed={marked}
+        disabled={locked}
         onClick={onMark}
         title={marked ? "取消标记" : "标记本题"}
       >

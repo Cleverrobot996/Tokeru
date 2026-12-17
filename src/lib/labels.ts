@@ -36,13 +36,25 @@ export function fmtDay(s?: string | null): string {
   return s.replace("T", " ").slice(0, 10);
 }
 
+/** 按本地日历取 YYYY-MM-DD（不要用 toISOString，它会把本地凌晨切到 UTC 的昨天）。 */
+export function localDay(d: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/** 近 N 天：按本地日历日计算起止，避开 UTC 时区与夏令时导致的日期偏移。 */
+export function recentLocalRange(days: number): { from: string; to: string } {
+  const now = new Date();
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1));
+  return { from: localDay(start), to: localDay(now) };
+}
+
 /** 人类可读的日期标题 */
 export function dayTitle(day: string): string {
   const today = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const t = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
-  const y = new Date(today.getTime() - 86400000);
-  const yt = `${y.getFullYear()}-${pad(y.getMonth() + 1)}-${pad(y.getDate())}`;
+  const t = localDay(today);
+  const y = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+  const yt = localDay(y);
   if (day === t) return `今天 · ${day}`;
   if (day === yt) return `昨天 · ${day}`;
   return day;

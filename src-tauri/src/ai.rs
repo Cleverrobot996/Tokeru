@@ -20,13 +20,23 @@ fn question_text(q: &Question) -> String {
     s
 }
 
+/// 本次练习的作答与得分上下文；题面由 explain 使用快照题目单独提供，这里不再重复。
+pub fn attempt_context(raw: &str, score: Option<i64>, points: i64) -> String {
+    let answer = if raw.trim().is_empty() { "（未作答）".to_string() } else { raw.trim().to_string() };
+    let score_text = match score {
+        Some(v) => format!("{v}（满分 {points}）"),
+        None => format!("未评分（满分 {points}）"),
+    };
+    format!("学生本次作答：{answer}\n本题得分：{score_text}")
+}
+
 fn with_thinking(body: &mut Value, provider: &str, thinking: bool) {
     if provider == "deepseek" {
         body["thinking"] = json!({"type": if thinking { "enabled" } else { "disabled" }});
     }
 }
 
-pub async fn explain(q: &Question, mode: &str, custom: &str, followup: Option<&str>, key: &str, base: &str, model: &str, provider: &str, thinking: bool) -> Result<AiResult, String> {
+pub async fn explain(q: &Question, mode: &str, custom: &str, followup: Option<&str>, attempt_context: Option<&str>, key: &str, base: &str, model: &str, provider: &str, thinking: bool) -> Result<AiResult, String> {
     if base.trim().is_empty() || model.trim().is_empty() {
         return Err("未配置 AI 服务，请先在设置里选择服务并填写 API 地址与模型。".into());
     }
@@ -34,11 +44,20 @@ pub async fn explain(q: &Question, mode: &str, custom: &str, followup: Option<&s
     let mode_text = match mode {
         "brief" => "先给结论，再用 2-4 句话说明关键依据；不要展开成完整解析。",
         "writing" => "按“内容/结构/语言”三项给出自评清单，每项 2-3 个可勾选问题；再给 2 条具体改写建议。",
+        "analyze" => "结合本次作答分析失分原因和具体改法：先对照参考答案指出本次作答的失分点与原因，再给出可以直接照着改的具体写法或示例。",
+        "rubric" => "按评分清单逐项评估本次作答：每项先说明依据，再指出最该改的一处，最后给出建议分数。",
         _ => "先给出简要结论，再逐项解释为什么正确答案成立、其他选项为什么不对，最后给一个记忆提示。",
     };
     let mut user = format!("{mode_text}\n\n{}", question_text(q));
+    if let Some(ctx) = attempt_context.filter(|ctx| !ctx.trim().is_empty()) {
+        user.push_str(&format!("\n本次练习作答情况：\n{ctx}"));
+    }
     if let Some(f) = followup.filter(|f| !f.trim().is_empty()) {
-        user.push_str(&format!("\n学生的追问：{f}\n请只回答追问，不要重复整段解析。"));
+        if mode == "rubric" {
+            user.push_str(&format!("\n评分清单与要求：{f}\n请逐项对照本次作答给出判断、修改建议与建议分数，不要重复整段通用解析。"));
+        } else {
+            user.push_str(&format!("\n学生的追问：{f}\n请只回答追问，不要重复整段解析。"));
+        }
     }
     let mut body = json!({
         "model": model,
@@ -411,5 +430,13 @@ mod tests {
         assert_eq!(req["thinking"]["budget_tokens"], 2048);
         assert_eq!(req["temperature"], 1.0);
         assert_eq!(req["max_tokens"], 4096);
+    }
+
+    #[test]
+    fn attempt_context_carries_only_answer_score_and_points() {
+        let ctx = attempt_context("我的原作答", Some(2), 5);
+        assert_eq!(ctx, "学生本次作答：我的原作答\n本题得分：2（满分 5）");
+        let unanswered = attempt_context("   ", None, 5);
+        assert_eq!(unanswered, "学生本次作答：（未作答）\n本题得分：未评分（满分 5）");
     }
 }

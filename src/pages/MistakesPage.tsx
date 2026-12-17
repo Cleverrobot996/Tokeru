@@ -18,16 +18,18 @@ export default function MistakesPage() {
   const [picked, setPicked] = useState<Set<number>>(new Set());
   const [open, setOpen] = useState<Set<number>>(new Set());
 
+  const all = q.data ?? [];
+  const learningCount = all.filter((m) => m.status === "learning").length;
   const rows = useMemo(() => {
     const k = kw.trim().toLowerCase();
-    return (q.data ?? []).filter(
+    return all.filter(
       (m) =>
         (status === "all" || m.status === status) &&
         (!setTitle || m.set_title === setTitle) &&
         (!k || m.question.stem.toLowerCase().includes(k)),
     );
-  }, [q.data, status, setTitle, kw]);
-  const sets = Array.from(new Set((q.data ?? []).map((m) => m.set_title)));
+  }, [all, status, setTitle, kw]);
+  const sets = Array.from(new Set(all.map((m) => m.set_title)));
 
   function toggle(id: number) {
     setPicked((prev) => {
@@ -39,37 +41,55 @@ export default function MistakesPage() {
   }
 
   async function master(id: number) {
-    await api.setMistakeStatus(id, "mastered");
-    await qc.invalidateQueries({ queryKey: ["mistakes"] });
-    toast.success("已标为已掌握");
+    try {
+      await api.setMistakeStatus(id, "mastered");
+      await qc.invalidateQueries({ queryKey: ["mistakes"] });
+      toast.success("已标为已掌握");
+    } catch (e) {
+      toast.error("更新失败：" + String(e));
+    }
+  }
+
+  async function restore(id: number) {
+    try {
+      await api.setMistakeStatus(id, "learning");
+      await qc.invalidateQueries({ queryKey: ["mistakes"] });
+      toast.success("已恢复待复练");
+    } catch (e) {
+      toast.error("更新失败：" + String(e));
+    }
   }
 
   async function review() {
     const ids = rows.filter((m) => picked.has(m.id)).map((m) => m.question_id);
     if (!ids.length) {
-      toast.error("先勾选要复习的题");
+      toast.error("先勾选要复练的题");
       return;
     }
-    const id = await api.createAttempt({ questionIds: ids, mode: "review", title: `错题复习 · ${ids.length} 题` });
-    nav(`/exam/${id}`);
+    try {
+      const id = await api.createAttempt({ questionIds: ids, mode: "review", title: `复练 · ${ids.length} 题` });
+      nav(`/exam/${id}`);
+    } catch (e) {
+      toast.error("创建复练失败：" + String(e));
+    }
   }
 
   return (
     <main className="page">
       <div className="page-head">
         <div>
-          <h1>错题本</h1>
-          <div className="sub">{rows.length} 题待复习 · 勾选后可以组一套复习练习</div>
+          <h1>复练清单</h1>
+          <div className="sub">{learningCount} 题待复练</div>
         </div>
         <div className="acts">
           <Button onClick={() => nav("/bank")}>去选题</Button>
-          <Button variant="primary" onClick={review} disabled={!picked.size}><Play size={15} /> 复习 {picked.size || ""}</Button>
+          <Button variant="primary" onClick={review} disabled={!picked.size}><Play size={15} /> 复练 {picked.size || ""}</Button>
         </div>
       </div>
 
       <div className="toolbar" style={{ marginBottom: 18 }}>
         <div className="seg">
-          {([["learning", "待复习"], ["mastered", "已掌握"], ["all", "全部"]] as ["learning" | "mastered" | "all", string][]).map(([k, label]) => (
+          {([["learning", "待复练"], ["mastered", "已掌握"], ["all", "全部"]] as ["learning" | "mastered" | "all", string][]).map(([k, label]) => (
             <button key={k} data-on={status === k} onClick={() => setStatus(k)}>{label}</button>
           ))}
         </div>
@@ -86,8 +106,8 @@ export default function MistakesPage() {
       {rows.length === 0 ? (
         <Empty>
           <NotebookPen size={22} />
-          <div style={{ marginTop: 8 }}>{q.data?.length ? "没有符合筛选条件的错题。" : "错题本还是空的。"}</div>
-          <div className="small muted" style={{ marginTop: 6 }}>练习记录里可以批量把错题写进来。</div>
+          <div style={{ marginTop: 8 }}>{all.length ? "没有符合条件的题目。" : "复练清单还是空的。"}</div>
+          {!all.length ? <div className="small muted" style={{ marginTop: 6 }}>在练习结果或题库里加入题目。</div> : null}
         </Empty>
       ) : (
         <div className="list">
@@ -96,7 +116,7 @@ export default function MistakesPage() {
             return (
               <div key={m.id} className="tile" data-selected={picked.has(m.id)} style={{ gap: 10 }}>
                 <div className="hstack" style={{ gap: 10, flexWrap: "wrap" }}>
-                  <input type="checkbox" className="checkbox" checked={picked.has(m.id)} onChange={() => toggle(m.id)} aria-label="选择这道错题" />
+                  <input type="checkbox" className="checkbox" checked={picked.has(m.id)} onChange={() => toggle(m.id)} aria-label="选择这道题" />
                   <span className="q-no">{m.question.number}</span>
                   <Chip>{qtypeLabel(m.question.qtype)}</Chip>
                   <span style={{ fontWeight: 600, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: "0 1 auto", maxWidth: 560 }}>
@@ -104,12 +124,16 @@ export default function MistakesPage() {
                   </span>
                   <div className="grow" />
                   <Chip>{m.set_title}</Chip>
-                  <Chip tone="warn">错 {m.wrong_count} 次</Chip>
-                  {m.due_at ? <Chip>下次 {m.due_at}</Chip> : null}
+                  {m.manual_added ? <Chip>手动收录</Chip> : null}
+                  {m.wrong_count > 0 ? <Chip tone="warn">做错 {m.wrong_count} 次</Chip> : null}
                   <Button size="sm" variant="ghost" onClick={() => setOpen((p) => { const n = new Set(p); if (n.has(m.id)) n.delete(m.id); else n.add(m.id); return n; })}>
                     <ChevronDown size={14} style={{ transform: expanded ? "rotate(180deg)" : undefined }} /> {expanded ? "收起" : "详情"}
                   </Button>
-                  <Button size="sm" variant="ghost" onClick={() => master(m.id)}><CheckCircle2 size={14} /> 已掌握</Button>
+                  {m.status === "mastered" ? (
+                    <Button size="sm" variant="ghost" onClick={() => restore(m.id)}><ChevronDown size={14} /> 恢复待复练</Button>
+                  ) : (
+                    <Button size="sm" variant="ghost" onClick={() => master(m.id)}><CheckCircle2 size={14} /> 已掌握</Button>
+                  )}
                 </div>
                 {expanded ? (
                   <div className="vstack" style={{ gap: 8, paddingLeft: 30 }}>

@@ -5,8 +5,10 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   ClipboardCopy,
   Copy,
   Crosshair,
@@ -17,25 +19,19 @@ import {
   RotateCcw,
   Tag,
   Upload,
-  Wand2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../lib/api";
-import { buildPrompt, IMPORT_SPEC, JSON_TEMPLATE } from "../lib/importPrompt";
+import { buildPrompt, JSON_TEMPLATE } from "../lib/importPrompt";
 import { richInlineHtml, richStemHtml } from "../lib/richText";
-import type { ImportPreview, Question } from "../lib/types";
+import type { ImportedBatch, ImportPreview, Question } from "../lib/types";
 import { PaperDoc } from "../components/PaperView";
 import type { PaperGroup } from "../components/PaperView";
 import { Button, Modal } from "../components/ui";
 import { pdfFileToText } from "../lib/pdf";
 import "../styles/import.css";
 
-const STEPS = [
-  { title: "材料", desc: "文件或粘贴" },
-  { title: "生成 JSON", desc: "复制提示词" },
-  { title: "预览校验", desc: "结构与警告" },
-  { title: "确认导入", desc: "写入或撤销" },
-];
+const STEPS = ["材料", "核对", "保存"];
 
 const QTYPE_LABEL: Record<string, string> = {
   choice_single: "单选",
@@ -48,8 +44,6 @@ const QTYPE_LABEL: Record<string, string> = {
   dictation: "听写",
   matching: "匹配",
 };
-
-const SPEC_LINES = IMPORT_SPEC.split("\n").length;
 
 const EMPTY_MATERIAL = "【把试卷材料粘贴到这里】";
 const MAX_TEXT_FILE = 8 * 1024 * 1024;
@@ -207,17 +201,21 @@ export default function ImportPage() {
   const [step, setStep] = useState(0);
   const [reached, setReached] = useState(0);
   const [text, setText] = useState("");
+  const [importText, setImportText] = useState("");
   const [fileName, setFileName] = useState("");
   const [title, setTitle] = useState("");
   const [extra, setExtra] = useState("");
   const [pasteBack, setPasteBack] = useState("");
   const [dragging, setDragging] = useState(false);
   const [promptPreviewOpen, setPromptPreviewOpen] = useState(false);
+  const [aiOpen, setAiOpen] = useState(false);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [reviewTab, setReviewTab] = useState<"table" | "paper">("table");
   const [flashQid, setFlashQid] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [batchId, setBatchId] = useState<number | null>(null);
+  const [batchInfo, setBatchInfo] = useState<ImportedBatch | null>(null);
+  const [batchError, setBatchError] = useState("");
   const [imported, setImported] = useState(0);
   const [confirmUndo, setConfirmUndo] = useState(false);
   const [fileInfo, setFileInfo] = useState("");
@@ -293,19 +291,34 @@ export default function ImportPage() {
 
   function resetMaterial() {
     setText("");
+    setImportText("");
     setFileName("");
     setFileInfo("");
     setPasteBack("");
+    setAiOpen(false);
+    setPromptPreviewOpen(false);
     setPreview(null);
     setBatchId(null);
+    setBatchInfo(null);
+    setBatchError("");
+    setConfirmUndo(false);
     setDragging(false);
     setWindowDrag(false);
     setReviewTab("table");
     setFlashQid(null);
   }
 
+  function startOver() {
+    resetMaterial();
+    setTitle("");
+    setExtra("");
+    setImported(0);
+    setStep(0);
+    setReached(0);
+  }
+
   function copyMaterialPrompt() {
-    void copyText(prompt, "已复制清洗提示词，交给任意 AI 后再把 JSON 贴回来");
+    void copyText(prompt, "已复制提示词");
   }
 
   async function loadFile(file?: File) {
@@ -330,9 +343,14 @@ export default function ImportPage() {
     }
     setPreview(null);
     setBatchId(null);
+    setBatchInfo(null);
+    setBatchError("");
+    setAiOpen(false);
+    setPasteBack("");
     setReviewTab("table");
     setFlashQid(null);
     setText("");
+    setImportText("");
     setFileName(file.name);
     setFileInfo("");
 
@@ -417,10 +435,15 @@ export default function ImportPage() {
       const t = await navigator.clipboard.readText();
       if (!t.trim()) return toast.error("剪贴板是空的。");
       setText(t);
+      setImportText("");
       setFileName("");
       setFileInfo("来自剪贴板");
       setPreview(null);
       setBatchId(null);
+      setBatchInfo(null);
+      setBatchError("");
+      setAiOpen(false);
+      setPasteBack("");
       setReviewTab("table");
       setFlashQid(null);
       toast.success("已粘贴剪贴板内容");
@@ -438,17 +461,17 @@ export default function ImportPage() {
     setBusy(true);
     try {
       const p = await api.previewImport({ text: input, title: title || undefined, kind: "json" });
-      setPreview(p);
-      setReviewTab("table");
-      setFlashQid(null);
       if (!p.questions.length) {
         if (notifyError) toast.error("没有读到题目，检查 JSON 结构。");
         return false;
       }
-      go(2);
+      setPreview(p);
+      setImportText(input);
+      setReviewTab("table");
+      setFlashQid(null);
+      go(1);
       return true;
     } catch (e) {
-      setPreview(null);
       if (notifyError) toast.error("预览失败：" + errorText(e));
       return false;
     } finally {
@@ -457,14 +480,9 @@ export default function ImportPage() {
   }
 
   async function usePasted() {
-    if (!pasteBack.trim()) return toast.error("先粘贴 AI 返回的 JSON。");
-    setText(pasteBack);
-    setFileName("");
-    setFileInfo("AI 返回的 JSON");
-    setPreview(null);
-    setBatchId(null);
-    setPasteBack("");
-    await runPreview(pasteBack);
+    const source = pasteBack.trim();
+    if (!source) return toast.error("先粘贴 AI 返回的 JSON。");
+    if (await runPreview(source)) setPasteBack("");
   }
 
   function locateWarning(warning: string) {
@@ -479,20 +497,46 @@ export default function ImportPage() {
   }
 
   async function confirmImport() {
-    if (!preview || !preview.questions.length) return;
+    if (!preview || !preview.questions.length || !importText) return;
     setBusy(true);
     try {
-      const id = await api.confirmImport({ text, title: title || preview.title });
+      const id = await api.confirmImport({ text: importText, title: title || preview.title });
       setBatchId(id);
       setImported(preview.questions.length);
+      setBatchInfo(null);
+      setBatchError("");
+      try {
+        setBatchInfo(await api.getImportBatch(id));
+      } catch (e) {
+        setBatchError("读取导入详情失败：" + errorText(e));
+      }
       await qc.invalidateQueries();
-      go(3);
+      go(2);
       toast.success("已导入 " + preview.questions.length + " 道题");
     } catch (e) {
       toast.error("导入失败：" + errorText(e));
     } finally {
       setBusy(false);
     }
+  }
+
+  async function openImported() {
+    if (!batchId || busy) return;
+    let info = batchInfo;
+    if (!info) {
+      setBusy(true);
+      try {
+        info = await api.getImportBatch(batchId);
+        setBatchInfo(info);
+        setBatchError("");
+      } catch (e) {
+        setBatchError("读取导入详情失败：" + errorText(e));
+        return;
+      } finally {
+        setBusy(false);
+      }
+    }
+    nav("/sets/" + info.set_id + "/answers");
   }
 
   async function undo() {
@@ -502,12 +546,7 @@ export default function ImportPage() {
       await api.undoImport(batchId);
       await qc.invalidateQueries();
       toast.success("已撤销本次导入");
-      setBatchId(null);
-      setConfirmUndo(false);
-      setImported(0);
-      resetMaterial();
-      setStep(0);
-      setReached(0);
+      startOver();
     } catch (e) {
       toast.error("撤销失败：" + errorText(e));
     } finally {
@@ -517,6 +556,17 @@ export default function ImportPage() {
 
   return (
     <main className="page">
+      <style>{`
+        .import-steps.is-three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+        .import-ai { margin-top: 14px; }
+        .import-ai details { margin-top: 12px; }
+        .import-ai summary, .import-detail summary { width: fit-content; cursor: pointer; font-size: 12.5px; color: var(--text-2); }
+        .import-ai textarea { margin-top: 14px; }
+        .import-detail { margin-top: 8px; }
+        .import-detail-body { display: flex; flex-direction: column; gap: 2px; margin-top: 6px; font-size: 12px; color: var(--text-3); }
+        @media (max-width: 900px) { .import-steps.is-three { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+        @media (max-width: 640px) { .import-steps.is-three { grid-template-columns: minmax(0, 1fr); } }
+      `}</style>
       {windowDrag ? (
         <div className="import-drop-overlay">
           <Upload size={30} />
@@ -527,29 +577,27 @@ export default function ImportPage() {
       <div className="page-head">
         <div>
           <h1>导入题目</h1>
-          <div className="sub">整卷先清洗成 JSON，再预览校验、确认导入；每一步都能回退。</div>
         </div>
         <div className="acts">
           <Button variant="ghost" size="sm" onClick={() => nav("/bank")}>查看题库</Button>
         </div>
       </div>
 
-      <div className="import-steps" role="tablist" aria-label="导入步骤">
-        {STEPS.map((s, i) => (
+      <div className="import-steps is-three" role="tablist" aria-label="导入步骤">
+        {STEPS.map((title, i) => (
           <button
-            key={s.title}
+            key={title}
             type="button"
             role="tab"
             aria-selected={step === i}
             className="import-step"
             data-state={step === i ? "on" : i < step ? "done" : "todo"}
-            disabled={i > reached}
+            disabled={i > reached || (step === 2 && i < step)}
             onClick={() => setStep(i)}
           >
             <span className="no">{i < step ? <Check size={15} /> : i + 1}</span>
             <span className="txt">
-              <strong>{s.title}</strong>
-              <small>{s.desc}</small>
+              <strong>{title}</strong>
             </span>
           </button>
         ))}
@@ -560,7 +608,6 @@ export default function ImportPage() {
           <div className="panel-head import-head">
             <div>
               <div className="panel-title">放入材料</div>
-              <div className="panel-sub">PDF、Markdown、TXT 或已清洗的 JSON；也可以直接粘贴。</div>
             </div>
             <div className="import-file-actions">
               <label className={"btn btn-soft btn-sm import-file-label" + (fileLoading ? " is-disabled" : "")}>
@@ -581,12 +628,6 @@ export default function ImportPage() {
               <Button size="sm" variant="ghost" disabled={fileLoading} onClick={() => void pasteFromClipboard()}>
                 <ClipboardCopy size={14} /> 粘贴
               </Button>
-              <Button size="sm" variant="soft" disabled={fileLoading} onClick={copyMaterialPrompt}>
-                <Copy size={14} /> 复制清洗提示词
-              </Button>
-              <Button size="sm" variant="ghost" disabled={fileLoading} onClick={() => setPromptPreviewOpen(true)}>
-                <FileText size={14} /> 预览提示词
-              </Button>
               {text || fileName ? (
                 <Button size="sm" variant="ghost" disabled={fileLoading} onClick={resetMaterial}>
                   清空
@@ -595,15 +636,26 @@ export default function ImportPage() {
             </div>
           </div>
 
-          <label className="field import-extra">
-            <span>额外要求（可选）</span>
-            <input
-              className="input"
-              value={extra}
-              onChange={(e) => setExtra(e.target.value)}
-              placeholder="例如：听力原文放进 answer.reference；每题 2 分"
-            />
-          </label>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", columnGap: 16 }}>
+            <label className="field import-extra">
+              <span className="field-label">标题（可选）</span>
+              <input
+                className="input"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="例如：2024 年秋季期末试卷"
+              />
+            </label>
+            <label className="field import-extra">
+              <span className="field-label">额外要求（可选）</span>
+              <input
+                className="input"
+                value={extra}
+                onChange={(e) => setExtra(e.target.value)}
+                placeholder="例如：听力原文放进 answer.reference；每题 2 分"
+              />
+            </label>
+          </div>
 
           <div
             className={"import-drop" + (dragging ? " is-over" : "")}
@@ -638,7 +690,6 @@ export default function ImportPage() {
                 <Loader2 size={22} className="spin" />
                 <strong>正在读取文件</strong>
                 <span>{loadingName}</span>
-                <small>提取前 {PDF_MAX_PAGES} 页文字。</small>
               </div>
             ) : (
               <>
@@ -647,12 +698,13 @@ export default function ImportPage() {
                   value={text}
                   onChange={(e) => {
                     setText(e.target.value);
+                    setImportText("");
                     setPreview(null);
                     setBatchId(null);
                     setReviewTab("table");
                     setFlashQid(null);
                   }}
-                  placeholder="把试卷原文、Markdown、TXT 或已清洗的 JSON 粘贴到这里，也可以把 PDF 拖进来…"
+                  placeholder="粘贴试卷原文或已清洗的 JSON，也可以把文件拖进来…"
                   spellCheck={false}
                 />
                 <div className="import-drop-foot">
@@ -671,101 +723,70 @@ export default function ImportPage() {
               <CheckCircle2 size={16} />
               <div className="import-check-text">
                 <strong>识别到规范 JSON · {materialCheck.count} 题</strong>
-                <span>{materialCheck.title ? materialCheck.title + "，可直接预览并校验。" : "结构完整，可直接预览并校验。"}</span>
+                {materialCheck.title ? <span>{materialCheck.title}</span> : null}
               </div>
-              <Button size="sm" variant="primary" disabled={busy} onClick={() => void runPreview()}>
-                {busy ? <Loader2 size={15} className="spin" /> : <ChevronRight size={15} />}
-                预览并校验
-              </Button>
+              <div className="import-check-actions">
+                <Button variant="primary" disabled={busy || fileLoading} onClick={() => void runPreview()}>
+                  {busy ? <Loader2 size={15} className="spin" /> : <ChevronRight size={15} />}
+                  核对并继续
+                </Button>
+              </div>
             </div>
           ) : materialCheck.kind === "raw" ? (
-            <div className="import-check" data-state="raw">
-              <AlertTriangle size={16} />
-              <div className="import-check-text">
-                <strong>{materialCheck.jsonish ? "JSON 还没写完" : "原始材料不是 JSON"}</strong>
-                <span>{materialCheck.reason} 复制提示词交给任意 AI，把返回的 JSON 粘回来。</span>
+            <>
+              <div className="import-check" data-state="raw">
+                <AlertTriangle size={16} />
+                <div className="import-check-text">
+                  <strong>{materialCheck.jsonish ? "JSON 还没写完" : "原始材料不是 JSON"}</strong>
+                  <span>{materialCheck.reason}</span>
+                </div>
+                <div className="import-check-actions">
+                  <Button variant="soft" size="sm" aria-expanded={aiOpen} onClick={() => setAiOpen((v) => !v)}>
+                    {aiOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                    用外部 AI 转换
+                  </Button>
+                </div>
               </div>
-            </div>
+              {aiOpen ? (
+                <section className="panel panel-pad import-card import-ai">
+                  <div className="import-card-actions" style={{ marginTop: 0 }}>
+                    <Button variant="soft" size="sm" onClick={copyMaterialPrompt}>
+                      <Copy size={14} /> 复制提示词
+                    </Button>
+                    <Button variant="ghost" size="sm" onClick={() => setPromptPreviewOpen(true)}>
+                      <FileText size={14} /> 预览提示词
+                    </Button>
+                  </div>
+                  <details>
+                    <summary>JSON 模板</summary>
+                    <pre className="import-json">{JSON_TEMPLATE}</pre>
+                    <div className="import-card-actions">
+                      <Button variant="soft" size="sm" onClick={() => void copyText(JSON_TEMPLATE, "已复制 JSON 模板")}>
+                        <Copy size={15} /> 复制 JSON 模板
+                      </Button>
+                    </div>
+                  </details>
+                  <textarea
+                    className="textarea import-editor import-editor-short"
+                    value={pasteBack}
+                    onChange={(e) => setPasteBack(e.target.value)}
+                    placeholder="把 AI 返回的 JSON 粘贴到这里…"
+                    spellCheck={false}
+                  />
+                  <div className="import-actions">
+                    <span className="spacer" />
+                    <Button variant="primary" disabled={busy || !pasteBack.trim()} onClick={() => void usePasted()}>
+                      {busy ? <Loader2 size={15} className="spin" /> : <ChevronRight size={15} />}
+                      校验并继续
+                    </Button>
+                  </div>
+                </section>
+              ) : null}
+            </>
           ) : null}
-
-          <div className="import-actions">
-            <span className="import-tip">
-              {fileLoading ? "正在提取 PDF 文字…" : "PDF 只读取文字；扫描件先 OCR，或交给外部 AI 处理。"}
-            </span>
-            <span className="spacer" />
-            <Button variant="primary" disabled={!text.trim() || busy || fileLoading} onClick={() => go(1)}>
-              下一步 <ChevronRight size={15} />
-            </Button>
-          </div>
         </div>
       ) : null}
       {step === 1 ? (
-        <div className="import-generate">
-          <section className="panel panel-pad import-card">
-            <div className="import-card-head">
-              <span className="import-badge"><FileJson size={16} /></span>
-              <div>
-                <div className="panel-title">直接改 JSON 模板</div>
-                <div className="panel-sub">熟悉字段时从骨架起笔，比从零写更快。</div>
-              </div>
-            </div>
-            <div className="import-meta">
-              <span><strong>1</strong> 份试卷</span>
-              <span><strong>2</strong> 个分区</span>
-              <span><strong>3</strong> 种题型示例</span>
-            </div>
-            <pre className="import-json">{JSON_TEMPLATE}</pre>
-            <div className="import-card-actions">
-              <Button variant="soft" onClick={() => void copyText(JSON_TEMPLATE, "已复制 JSON 模板")}>
-                <Copy size={15} /> 复制 JSON 模板
-              </Button>
-            </div>
-          </section>
-
-          <section className="panel panel-pad import-card import-card-wide">
-            <div className="import-card-head">
-              <span className="import-badge"><Wand2 size={16} /></span>
-              <div>
-                <div className="panel-title">在 AI 里生成后粘回</div>
-                <div className="panel-sub">只认最外层一对花括号；代码围栏和前后说明会被忽略。</div>
-              </div>
-            </div>
-            <textarea
-              className="textarea import-editor import-editor-short"
-              value={pasteBack}
-              onChange={(e) => setPasteBack(e.target.value)}
-              placeholder="把 AI 返回的 JSON 粘贴到这里…"
-              spellCheck={false}
-            />
-            <div className="import-actions">
-              <span className="import-tip">校验会检查题型、题号、答案与引用。</span>
-              <span className="spacer" />
-              <Button variant="primary" disabled={busy || !pasteBack.trim()} onClick={() => void usePasted()}>
-                {busy ? <Loader2 size={15} className="spin" /> : <ChevronRight size={15} />}
-                校验并预览
-              </Button>
-            </div>
-          </section>
-
-          <div className="import-actions import-actions-plain">
-            <Button variant="ghost" onClick={() => go(0)}><ChevronLeft size={15} /> 上一步</Button>
-            {materialCheck.kind !== "json" ? (
-              <span className="import-tip">当前材料还不是规范 JSON，先回上一步清洗，或把 AI 返回的 JSON 粘到上面的框里。</span>
-            ) : null}
-            <span className="spacer" />
-            <Button
-              variant="soft"
-              onClick={() => void runPreview()}
-              disabled={!text.trim() || busy || materialCheck.kind !== "json"}
-              title={materialCheck.kind !== "json" ? "当前材料不是规范 JSON" : undefined}
-            >
-              用已有 JSON 预览
-            </Button>
-          </div>
-        </div>
-      ) : null}
-
-      {step === 2 ? (
         <div className="import-review">
           <section className="panel panel-pad">
             <div className="panel-head import-head">
@@ -852,10 +873,6 @@ export default function ImportPage() {
                       原卷预览
                     </button>
                   </div>
-                  <span className="spacer" />
-                  <span className="import-tip">
-                    {reviewTab === "paper" ? "按分区、材料和题号还原排版；警告可定位到题。" : "快速核对题型、答案、标签与分值。"}
-                  </span>
                 </div>
 
                 <div className="import-warns">
@@ -875,7 +892,7 @@ export default function ImportPage() {
                       );
                     })
                   ) : (
-                    <div className="import-ok"><CheckCircle2 size={15} /> 结构完整，没有发现需要修正的地方。</div>
+                    <div className="import-ok"><CheckCircle2 size={15} /> 校验通过，没有发现警告。</div>
                   )}
                 </div>
 
@@ -972,17 +989,14 @@ export default function ImportPage() {
             ) : (
               <div className="empty">
                 <FileJson size={22} />
-                <div>还没有预览。回到上一步放入 JSON，或点下面重新校验。</div>
+                <div>还没有预览。返回上一步放入材料。</div>
               </div>
             )}
 
             <div className="import-actions">
-              <Button variant="ghost" onClick={() => go(1)}><ChevronLeft size={15} /> 上一步</Button>
-              <Button variant="ghost" onClick={() => void runPreview()} disabled={busy || !text.trim()}>
-                {busy ? <Loader2 size={15} className="spin" /> : <RotateCcw size={15} />} 重新校验
-              </Button>
+              <Button variant="ghost" onClick={() => go(0)}><ChevronLeft size={15} /> 上一步</Button>
               <span className="spacer" />
-              <Button variant="primary" onClick={() => void confirmImport()} disabled={busy || !preview}>
+              <Button variant="primary" onClick={() => void confirmImport()} disabled={busy || !preview || !importText}>
                 {busy ? <Loader2 size={15} className="spin" /> : <Check size={15} />} 确认导入 {preview?.question_count ?? 0} 题
               </Button>
             </div>
@@ -990,13 +1004,16 @@ export default function ImportPage() {
         </div>
       ) : null}
 
-      {step === 3 ? (
+      {step === 2 ? (
         <section className="panel panel-pad import-success">
           <div className="import-success-icon"><CheckCircle2 size={30} /></div>
           <h2>已导入 {imported} 道题</h2>
-          <div className="import-success-sub">
-            批次 #{batchId ?? "—"}，可以在题库里撤销这次写入。
-          </div>
+          {batchError ? (
+            <div className="import-clean-error">
+              <AlertTriangle size={15} />
+              <span>{batchError}</span>
+            </div>
+          ) : null}
           <div className="import-success-actions">
             {confirmUndo ? (
               <>
@@ -1008,26 +1025,33 @@ export default function ImportPage() {
               </>
             ) : (
               <>
-                <Button variant="primary" onClick={() => nav("/bank")}>去题库看看</Button>
-                <Button variant="soft" onClick={() => { resetMaterial(); setStep(0); setReached(0); }}>再导入一份</Button>
+                <Button variant="primary" disabled={!batchId || busy} onClick={() => void openImported()}>
+                  {busy ? <Loader2 size={15} className="spin" /> : <ChevronRight size={15} />}
+                  打开刚导入的试卷
+                </Button>
+                <Button variant="soft" disabled={busy} onClick={startOver}>再导入一份</Button>
                 <Button variant="ghost" onClick={() => setConfirmUndo(true)}>
                   <RotateCcw size={15} /> 撤销本次导入
                 </Button>
               </>
             )}
           </div>
+          <details className="import-detail">
+            <summary>导入详情</summary>
+            <div className="import-detail-body">
+              <span>批次号 #{batchInfo?.batch_id ?? batchId ?? "—"}</span>
+              {batchInfo?.title ? <span>试卷：{batchInfo.title}</span> : null}
+            </div>
+          </details>
         </section>
       ) : null}
 
       <Modal
         open={promptPreviewOpen}
         onClose={() => setPromptPreviewOpen(false)}
-        title="清洗提示词预览"
+        title="提示词预览"
         width={900}
       >
-        <div className="import-prompt-hint">
-          共 {SPEC_LINES} 行规范；把下面的提示词和材料一起交给任意 AI，拿回 JSON 后粘到第一步。
-        </div>
         <pre className="import-prompt">{prompt}</pre>
         <div className="import-actions import-actions-plain">
           <span className="spacer" />

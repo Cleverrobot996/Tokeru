@@ -805,6 +805,25 @@ body.exam-dragging .exam-handle::after {
   transition: border-color 0.15s var(--ease), box-shadow 0.15s var(--ease);
 }
 
+.sheet-match {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sheet-match-opts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.sheet-match-opts .sheet-opt {
+  min-width: 24px;
+  height: 22px;
+  font-size: 10.5px;
+}
+
 .sheet-area {
   width: 100%;
   min-height: 38px;
@@ -865,6 +884,63 @@ body.exam-dragging .exam-handle::after {
 .sheet-flag:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 0;
+}
+
+/* ---------- 到期自动交卷与锁定 ---------- */
+.exam-auto-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 9px 20px;
+  border-bottom: 1px solid var(--line);
+  background: var(--warn-soft);
+  color: var(--text);
+}
+
+.exam-auto-banner.is-failed {
+  background: var(--bad-soft);
+}
+
+.exam-auto-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.exam-auto-banner b {
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.exam-auto-banner span {
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.exam-auto-banner .btn {
+  flex: none;
+}
+
+.exam-timer:disabled {
+  cursor: not-allowed;
+  opacity: 0.62;
+}
+
+.sheet-line:disabled,
+.sheet-area:disabled {
+  cursor: not-allowed;
+  opacity: 0.72;
+  background: var(--surface-2);
+}
+
+.sheet-opt:disabled,
+.sheet-flag:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 /* ---------- 交卷确认 ---------- */

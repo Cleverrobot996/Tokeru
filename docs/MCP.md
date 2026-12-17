@@ -1,8 +1,8 @@
-# Tokeru MCP 接入说明（0.1.3）
+# Tokeru MCP 接入说明（0.2.0）
 
 > Tokeru 0.1.0 内置一个只监听 127.0.0.1 的 MCP Server（Streamable HTTP，默认 http://127.0.0.1:17890/mcp，共 22 个工具）。外部 Agent 可以读取题库、校验导入并写入试卷；服务默认关闭、默认只读，写操作必须先在「设置 → MCP 连接」关闭只读。只读开关切换后立即生效，已连接的客户端不需要重连。
 
-本文按当前 0.1.3 源码核对，主要依据：
+本文按当前 0.2.0 源码核对，主要依据：
 
 - [mcp.rs](../src-tauri/src/mcp.rs)：Server 生命周期、鉴权、CORS、22 个工具和 3 个 Tauri 命令。
 - [commands.rs](../src-tauri/src/commands.rs)：导入预览、确认导入、撤销导入的底层实现。
@@ -205,15 +205,15 @@ Tokeru 没有 stdio transport。只支持 stdio 的客户端不能直接通过 c
 | **list_tags** | 列出全部标签、使用次数、所属标签栏和颜色。 | 无 |
 | **list_tag_groups** | 列出标签栏（学科、题型、难度、自定义）。 | 无 |
 | **bank_stats** | 题库统计：试卷数、题目数、分区数、材料数、标签数、练习记录数、错题数。 | 无 |
-| **list_records** | 列出已交卷的练习记录，可按日期范围过滤。 | from、to，格式 YYYY-MM-DD，含边界 |
+| **list_records** | 列出练习记录（含进行中），可按日期范围过滤并分页，返回 total 与 records。 | from、to（YYYY-MM-DD 含边界）；limit（1–500，默认 100）、offset |
 | **get_attempt** | 读取一次练习的作答、得分、AI 评语和关联题目。 | attempt_id |
 
 几个返回口径：
 
-- list_bank 默认只返回未归档题（archived=active），按 position 排序；limit 默认 100，范围 1–2000。返回结构是 total 和 questions。
+- list_bank 默认只返回未归档题（archived=active），按 position 排序；limit 默认 100，范围 1–2000，offset 可翻页；筛选条件在 SQL 中执行，返回 total（真实总数）、questions 与 matched_set_ids。支持 tags（同标签栏 OR、跨栏 AND）、q、set_id、section_id、qtype、folder_id。
 - search_questions 与 list_bank 共用参数和查询路径；区别只是调用意图。需要精确搜索时两者都可，参数以 q 为主。
-- list_records 只查 status=submitted 的记录，按 finished_at 倒序，最多返回 300 条。不要拿它统计进行中的练习。
-- bank_stats 的 attempts 是 attempts 表的总行数，包含未交卷；与 list_records 的已交卷口径不同。展示时要么说明口径，要么改用 list_records。
+- list_records 包含已交卷与进行中记录，按最近完成/保存时间倒序分页；返回 total 与当前页 records（每条含 last_saved_at）。
+- bank_stats 的 attempts 是 attempts 表的总行数；list_records 同样涵盖进行中与已交卷，两者口径一致。
 - 工具返回字段使用 snake_case，例如 question_count、section_count、last_attempt_at、set_id。
 
 ### 4.2 导入与制卷（4 个）
@@ -225,7 +225,7 @@ Tokeru 没有 stdio transport。只支持 stdio 的客户端不能直接通过 c
 | **get_import_spec** | 返回 Tokeru 当前使用的导入规范（JSON 结构、字段、题型、图片规则）。清洗材料前先调用。 | 无 |
 | **preview_import** | 校验并预览一份待导入试卷，返回题目数、警告、预览结构和 preview_id；确认前不写数据库。 | text（JSON 或 Markdown 文本）、title 可选 |
 | **confirm_import** | 把 preview_import 的预览写入题库，创建一份新试卷。preview_id 只能使用一次。 | preview_id、title 可选（覆盖预览标题） |
-| **undo_import** | 撤销一次导入：删除该批次创建的整份试卷及其练习记录。 | batch_id |
+| **undo_import** | 撤销一次导入：删除该批次创建的整份试卷与题库题目；已产生的练习记录保留为快照存档。 | batch_id |
 
 preview_import 的返回结构：
 
@@ -270,7 +270,7 @@ undo_import 返回：
 - preview_id 保存在当前 Tokeru 进程的内存中；应用重启即丢失，不能跨进程复用。
 - preview_import 会顺手清理超过 2 小时的旧预览；返回的 expires_in_seconds 为 7200。
 - confirm_import 也会检查创建时间；超过 2 小时会返回「预览已超过 2 小时，请重新 preview_import」。
-- undo_import 是破坏性操作，会连带删除该试卷的练习记录；调用前先向用户确认 batch_id 和标题。
+- undo_import 是破坏性操作，会删除该批次创建的试卷与题库题目；已产生的练习记录会保留为快照存档。调用前先向用户确认 batch_id 和标题。
 
 ### 4.3 编辑与整理（5 个）
 
@@ -278,7 +278,7 @@ undo_import 返回：
 
 | 工具 | 用途 | 关键参数 |
 | --- | --- | --- |
-| **update_question** | 修改一道题的题型、标签或题干 HTML；只传需要改的字段。 | question_id；qtype、tags、stem 均可选 |
+| **update_question** | 修改一道题的题型、标签、题干 HTML、答案或选项；只传需要改的字段。 | question_id；qtype、tags、stem、answer、options 均可选 |
 | **rename_set** | 重命名一份试卷。 | set_id、title |
 | **update_set_tags** | 覆盖一份试卷的标签列表（不是追加）。 | set_id、tags |
 | **create_folder** | 新建一个文件夹，返回 folder_id。 | name、parent_id 可选 |
@@ -286,10 +286,10 @@ undo_import 返回：
 
 补充：
 
-- update_question 只更新传入的非空字段；stem 上限 8 MB，超出返回「题图太大：单题题干请控制在 8 MB 以内。」
+- update_question 只更新传入的字段；可以只传 answer 或只传 options，也可以同时传多个字段。完全没传可修改字段会返回「update_question 没有要修改的字段。」；答案结构不合法会拒绝且不写入任何改动；stem 不能为空，上限 8 MB（超出返回「题干超过 8 MB。」）。改题型时会同步迁移答案结构（如简答→填空保留 accept），有歧义（多选→单选多个正确项等）时返回错误，需先用 answer 参数确认新答案；题目不存在会报错，不会假装成功。`edit` 的 `update_question` 与独立 `update_question` 共用同一套字段、答案格式与空内容校验，只改答案或只改选项在两个入口都应成功。
 - update_set_tags 会用传入数组整体替换标签；想追加要先读取旧标签再合并。
 - assign_set_folder 的 folder_id 为 null 或省略时是「未分类」，不是删除文件夹。
-- 写工具不保证目标一定存在：update_question 对不存在的 question_id 可能仍返回 updated=true，但没有任何行变化；写前先用 get_question/get_set 确认 id。
+- update_question 会校验题目存在与答案结构；assign_set_folder 等其余简单写工具仍建议先用 get_question/get_set 确认 id。
 
 ### 4.4 领域工具（3 个）
 
@@ -299,7 +299,7 @@ undo_import 返回：
 | --- | --- | --- |
 | **library** | overview / folders / materials / sections / batches / attempts / mistakes / stats / export_set / export_bank | 一次读取一类题库数据。materials 返回材料原文；sections 返回分区；attempts 含进行中记录；export_set 需要 set_id；export_bank 可带 set_id / folder_id / limit。 |
 | **questions** | list / search / get / batch_get / stats | list/search 复用 list_bank 筛选；get 同时返回题目、分区和共享材料；batch_get 一次最多 100 题；stats 按题型统计。 |
-| **edit** | update_question / update_material / update_section / delete_set | 按领域修改。只传要改的字段；update_material 写材料正文；delete_set 需要 confirm=true，会连带删除该卷练习记录。 |
+| **edit** | update_question / update_material / update_section / delete_set | 按领域修改。只传要改的字段；update_material 写材料正文；delete_set 需要 confirm=true，会删除该卷题库题目，已产生的练习记录保留为快照存档。 |
 
 领域工具的建议：
 
@@ -340,7 +340,7 @@ undo_import 返回：
 ~~~
 
 6. **验证结果**：用返回的 set_id 调用 get_set，检查题量、分区、材料和答案；用 list_sets 确认新试卷出现在列表里。
-7. **需要撤销**：用返回的 batch_id 调用 undo_import。它会删除整份试卷及练习记录，执行前必须让用户确认。
+7. **需要撤销**：用返回的 batch_id 调用 undo_import。它会删除整份试卷及题库题目，已产生的练习记录保留快照；执行前必须让用户确认。
 8. **后续修改**：改标题用 rename_set，改标签用 update_set_tags，改题用 update_question，整理目录用 create_folder + assign_set_folder。
 
 ### 5.3 工具调用顺序速查
@@ -548,12 +548,12 @@ curl -i -X POST "$BASE" \
 4. **设置页配置示例已补 `type: "http"`**：Claude Desktop 等客户端可直接用；不支持请求头的客户端才用 `?token=`，该链接含 Token，不要截图或转发。
 5. **mcp_status 的 Token 回填边界**：服务未运行时，只有 manager 的 token 为空才用 settings 里的 token 回填；如果服务曾运行、停用后在设置页重置 Token，界面可能短暂显示 manager 里的旧 Token。实际启动时以 settings 为准；遇到不一致可再重置或重启。
 6. **端口校验只在前端**：后端 mcp_configure 的 port 是 Option<u16>，1024–65535 是设置页的校验；直接调用 Tauri 命令不受这个下限保护。普通用户只需通过设置页操作。
-7. **写工具不校验目标存在**：update_question 对不存在的 question_id 也可能返回 updated=true；assign_set_folder 也会直接 UPDATE。写前先读。
+7. **部分写工具不校验目标存在**：assign_set_folder 会直接 UPDATE；update_question 已改为题目不存在时报错并校验答案结构。写前先读。
 8. **没有 stdio transport**：只支持 Streamable HTTP；只支持 stdio 的客户端必须桥接。
 9. **只在 Tauri 中运行**：浏览器预览的 MCP 卡片走 mock，不会真正监听；不要在浏览器里验证 401/SSE。
 10. **服务随应用退出**：没有托盘常驻或 Windows 服务；应用关闭后客户端会连接失败，重开应用后按设置自动恢复。
 11. **会话不持久化**：LocalSessionManager 的会话在进程内；应用重启后旧 mcp-session-id 失效，必须重新 initialize。
-12. **undo_import 是破坏性操作**：会删除该批次创建的整份试卷及其练习记录；没有 dry-run。
+12. **undo_import 是破坏性操作**：会删除该批次创建的整份试卷及题库题目；已产生的练习记录保留为快照存档；没有 dry-run。
 13. **CORS 与查询参数**：CORS 为 *，Token 可放查询参数；这是本地工具的便利性设计，不是强安全边界。不要把 Token 暴露给不可信网页或日志。
 
 ## 9. 验证清单与交接

@@ -51,10 +51,12 @@ export interface Section {
   set_id: number;
   key: string;
   title: string;
+  subtitle?: string;
   kind: string;
   position: number;
-  instructions: string;
-  duration_minutes: number | null;
+  audio_file?: string | null;
+  instructions?: string;
+  duration_minutes?: number | null;
   material_id: number | null;
   question_count?: number;
 }
@@ -104,6 +106,9 @@ export interface AttemptSummary {
   max_score: number;
   question_count: number;
   answered_count: number;
+  pending_count: number;
+  /** 最近一次保存作答的时间；进行中练习用于「继续」入口。 */
+  last_saved_at?: string | null;
 }
 
 export interface AttemptQuestion extends Question {
@@ -122,7 +127,33 @@ export interface AttemptDetail extends AttemptSummary {
   sections: Section[];
   materials: Material[];
   time_limit: number;
+  /** 倒计时截止时刻（Unix 毫秒，UTC）；不限时为 null。 */
+  timer_deadline_ms: number | null;
   set?: SetSummary | null;
+}
+
+export interface AttemptTimer {
+  time_limit: number;
+  timer_deadline_ms: number | null;
+}
+
+export interface RecordPage {
+  total: number;
+  records: AttemptSummary[];
+}
+
+export interface HomeOverview {
+  in_progress_count: number;
+  pending_attempt_count: number;
+  pending_question_count: number;
+  drafts: AttemptSummary[];
+  pending_attempts: AttemptSummary[];
+  recent_done: AttemptSummary[];
+}
+
+export interface RestoreResult {
+  missing_media: string[];
+  restored_media: number;
 }
 
 export interface Mistake {
@@ -137,6 +168,7 @@ export interface Mistake {
   last_correct_at: string | null;
   status: "learning" | "mastered";
   origin: string;
+  manual_added: boolean;
   due_at: string | null;
   note: string;
 }
@@ -158,7 +190,7 @@ export interface AppSettings {
   timer_presets: number[];
   default_timer: number;
   accent: string;
-  theme: "light" | "dark" | "system";
+  theme: "light" | "white" | "dark" | "system";
 }
 
 export interface AiResult {
@@ -198,6 +230,7 @@ export interface AiConfigInput {
 
 /** 一题的分值分配。 */
 export interface ScoreItem {
+  question_id?: number | null;
   number: number;
   points: number;
   reason: string;
@@ -221,6 +254,14 @@ export interface GradeItemResult {
   comment: string;
 }
 
+/** AI 已返回但写入前发现已被手工评分或评分版本变化，因此保留原分的题目。 */
+export interface GradeSkippedItem {
+  question_id: number;
+  number: number;
+  label: string;
+  reason: string;
+}
+
 /** AI 判主观题的结果。 */
 export interface GradeAttemptResult {
   attempt_id: number;
@@ -230,6 +271,7 @@ export interface GradeAttemptResult {
   model: string;
   items: GradeItemResult[];
   missing: number[];
+  skipped: GradeSkippedItem[];
 }
 
 export interface BankFilters {
@@ -237,17 +279,29 @@ export interface BankFilters {
   set_ids?: number[] | null;
   section_id?: number | null;
   qtype?: string;
+  qtypes?: string[] | null;
   tag?: string;
   tags?: string[] | null;
   q?: string;
   sort?: "added_desc" | "added_asc" | "number_asc" | "number_desc";
   limit?: number;
   offset?: number;
+  archived?: "active" | "archived" | "all";
+  /** 只取所在试卷未归入任何文件夹的题目。 */
+  unfiled?: boolean;
+  /** 只取指定题目 ID。 */
+  ids?: number[];
 }
 
 export interface BankResult {
   total: number;
   questions: Question[];
+  matched_set_ids?: number[];
+}
+
+export interface QTypeInfo {
+  qtype: QType;
+  count: number;
 }
 
 export interface Folder {
@@ -270,7 +324,7 @@ export interface TagInfo {
   group_color: string;
 }
 
-/** 标签栏：学科 / 题型 / 难度，或用户自定义的栏。 */
+/** 标签栏：学科 / 难度，或用户自定义的栏。 */
 export interface TagGroup {
   id: number;
   name: string;
@@ -307,4 +361,10 @@ export interface ImportPreview {
   sections?: Section[];
   materials?: Material[];
   raw?: string;
+}
+
+export interface ImportedBatch {
+  batch_id: number;
+  set_id: number;
+  title: string;
 }

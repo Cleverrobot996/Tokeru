@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
 import { useNavigate } from "react-router-dom";
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   BookOpen,
@@ -18,6 +18,7 @@ import {
   Pencil,
   Play,
   Plus,
+  RotateCcw,
   Search,
   ShoppingBasket,
   Tags,
@@ -27,9 +28,10 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../lib/api";
-import { qtypeLabel } from "../lib/labels";
-import type { Folder as FolderItem, Material, Question, SetSummary, TagGroup } from "../lib/types";
+import { fmtTime, qtypeLabel } from "../lib/labels";
+import type { AttemptSummary, Folder as FolderItem, Material, Question, SetSummary, TagGroup } from "../lib/types";
 import { PaperDoc, PaperQuestion, shortNo, shortSection, type PaperGroup } from "../components/PaperView";
+import StartPracticeDialog from "../components/StartPracticeDialog";
 import { TagBoard } from "../components/TagBoard";
 import { TagChips } from "../components/TagChips";
 import { Button, Chip, Modal } from "../components/ui";
@@ -40,6 +42,16 @@ type Display = "both" | "sets" | "questions";
 type SortKey = "number_asc" | "number_desc" | "added_asc" | "added_desc";
 type FolderSel = "all" | "unfiled" | number;
 type Density = "brief" | "detail";
+type BankView = {
+  query: string;
+  display: Display;
+  sort: SortKey;
+  selTags: string[];
+  selQtypes: string[];
+  selSets: number[];
+  folderSel: FolderSel;
+  density: Density;
+};
 
 type DetailBundle = {
   set: SetSummary;
@@ -55,6 +67,41 @@ type DetailBundle = {
 };
 
 const BASKET_KEY = "tokero:bank-basket";
+const VIEW_KEY = "tokeru.bank.filters.v1";
+const DISPLAYS: Display[] = ["both", "sets", "questions"];
+const SORTS: SortKey[] = ["number_asc", "number_desc", "added_asc", "added_desc"];
+const DENSITIES: Density[] = ["brief", "detail"];
+
+function defaultBankView(): BankView {
+  return { query: "", display: "both", sort: "number_asc", selTags: [], selQtypes: [], selSets: [], folderSel: "all", density: "brief" };
+}
+
+/** 返回题库时恢复筛选/显示状态；字段逐项校验，损坏或缺失时回退默认值。 */
+function loadBankView(): BankView {
+  const fallback = defaultBankView();
+  try {
+    const raw = sessionStorage.getItem(VIEW_KEY);
+    if (!raw) return fallback;
+    const data: unknown = JSON.parse(raw);
+    if (!data || typeof data !== "object") return fallback;
+    const v = data as Record<string, unknown>;
+    const strings = (x: unknown) => (Array.isArray(x) ? x.filter((i): i is string => typeof i === "string") : []);
+    const numbers = (x: unknown) => (Array.isArray(x) ? x.filter((i): i is number => typeof i === "number" && Number.isFinite(i)) : []);
+    const folder = v.folderSel;
+    return {
+      query: typeof v.query === "string" ? v.query : fallback.query,
+      display: DISPLAYS.includes(v.display as Display) ? (v.display as Display) : fallback.display,
+      sort: SORTS.includes(v.sort as SortKey) ? (v.sort as SortKey) : fallback.sort,
+      selTags: strings(v.selTags),
+      selQtypes: strings(v.selQtypes),
+      selSets: numbers(v.selSets),
+      folderSel: typeof folder === "number" && Number.isFinite(folder) ? folder : folder === "unfiled" ? "unfiled" : "all",
+      density: DENSITIES.includes(v.density as Density) ? (v.density as Density) : fallback.density,
+    };
+  } catch {
+    return fallback;
+  }
+}
 
 function errorText(e: unknown) {
   if (e instanceof Error) return e.message;
@@ -82,14 +129,16 @@ export default function BankPage() {
   const cancelRenameRef = useRef(false);
   const renameBusyRef = useRef(false);
 
-  const [query, setQuery] = useState("");
-  const [display, setDisplay] = useState<Display>("both");
-  const [sort, setSort] = useState<SortKey>("number_asc");
-  const [selTags, setSelTags] = useState<string[]>([]);
+  const [initialView] = useState(loadBankView);
+  const [query, setQuery] = useState(initialView.query);
+  const [display, setDisplay] = useState<Display>(initialView.display);
+  const [sort, setSort] = useState<SortKey>(initialView.sort);
+  const [selTags, setSelTags] = useState<string[]>(initialView.selTags);
+  const [selQtypes, setSelQtypes] = useState<string[]>(initialView.selQtypes);
   const [tagQuery, setTagQuery] = useState("");
-  const [selSets, setSelSets] = useState<number[]>([]);
-  const [folderSel, setFolderSel] = useState<FolderSel>("all");
-  const [density, setDensity] = useState<Density>("brief");
+  const [selSets, setSelSets] = useState<number[]>(initialView.selSets);
+  const [folderSel, setFolderSel] = useState<FolderSel>(initialView.folderSel);
+  const [density, setDensity] = useState<Density>(initialView.density);
   const [selected, setSelected] = useState<Set<number>>(() => new Set());
   const [basketOpen, setBasketOpen] = useState(() => {
     try {
@@ -109,21 +158,96 @@ export default function BankPage() {
   const [tagBoardOpen, setTagBoardOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<SetSummary | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [selectingAll, setSelectingAll] = useState(false);
+  const [selectedAllKey, setSelectedAllKey] = useState<string | null>(null);
+  const [practiceTarget, setPracticeTarget] = useState<{ setId: number; restart: boolean } | null>(null);
+  const PAGE_SIZE = 200;
 
   const setsQ = useQuery({ queryKey: ["sets"], queryFn: api.listSets });
   const tagsQ = useQuery({ queryKey: ["tags"], queryFn: api.listTags });
   const tagGroupsQ = useQuery({ queryKey: ["tagGroups"], queryFn: api.listTagGroups });
+  const qtypesQ = useQuery({ queryKey: ["qtypes"], queryFn: api.listQtypes });
+  const draftsQ = useQuery({ queryKey: ["records", "drafts", "exam"], queryFn: () => api.listDrafts({ mode: "exam" }) });
   const foldersQ = useQuery({ queryKey: ["folders"], queryFn: api.listFolders });
-  const bankQ = useQuery({
-    queryKey: ["bank", "all"],
-    queryFn: () => api.listBank({ limit: 2000 }),
+
+  // 搜索关键词、标签、试卷、文件夹、排序全部交给后端，在完整筛选结果上分页并返回真实总数。
+  const serverFilters = useMemo(
+    () => ({
+      q: query.trim() || undefined,
+      tags: selTags.length ? selTags : undefined,
+      qtypes: selQtypes.length ? selQtypes : undefined,
+      set_ids: selSets.length ? selSets : undefined,
+      folder_id: typeof folderSel === "number" ? folderSel : undefined,
+      unfiled: folderSel === "unfiled" ? true : undefined,
+      sort,
+      archived: "active" as const,
+    }),
+    [query, selTags, selQtypes, selSets, folderSel, sort],
+  );
+  const bankKey = useMemo(
+    () => JSON.stringify({
+      q: serverFilters.q ?? "",
+      tags: serverFilters.tags ?? [],
+      qtypes: serverFilters.qtypes ?? [],
+      sets: serverFilters.set_ids ?? [],
+      folder_id: serverFilters.folder_id ?? null,
+      unfiled: serverFilters.unfiled ?? false,
+      sort: serverFilters.sort,
+    }),
+    [serverFilters],
+  );
+  const bankQ = useInfiniteQuery({
+    queryKey: ["bank", bankKey],
+    queryFn: ({ pageParam }) => api.listBank({ ...serverFilters, limit: PAGE_SIZE, offset: pageParam }),
+    initialPageParam: 0,
+    getNextPageParam: (last, all) => {
+      const loaded = all.reduce((sum, page) => sum + page.questions.length, 0);
+      return loaded < last.total ? loaded : null;
+    },
   });
 
   const sets: SetSummary[] = useMemo(() => setsQ.data ?? [], [setsQ.data]);
   const tags = useMemo(() => tagsQ.data ?? [], [tagsQ.data]);
   const tagGroups: TagGroup[] = useMemo(() => tagGroupsQ.data ?? [], [tagGroupsQ.data]);
+  const qtypes = useMemo(() => qtypesQ.data ?? [], [qtypesQ.data]);
   const folders: FolderItem[] = useMemo(() => foldersQ.data ?? [], [foldersQ.data]);
-  const questions: Question[] = useMemo(() => bankQ.data?.questions ?? [], [bankQ.data]);
+  /** 每份试卷最近一次进行中的整卷草稿，用于试卷卡的继续/重新开始入口。 */
+  const draftBySet = useMemo(() => {
+    const map = new Map<number, AttemptSummary>();
+    for (const r of draftsQ.data ?? []) {
+      if (r.status !== "in_progress" || r.mode !== "exam" || r.set_id == null) continue;
+      const prev = map.get(r.set_id);
+      if (!prev) {
+        map.set(r.set_id, r);
+        continue;
+      }
+      const at = r.last_saved_at ?? r.started_at;
+      const pt = prev.last_saved_at ?? prev.started_at;
+      if (at > pt || (at === pt && r.id > prev.id)) map.set(r.set_id, r);
+    }
+    return map;
+  }, [draftsQ.data]);
+  const questions: Question[] = useMemo(() => {
+    const seen = new Set<number>();
+    const out: Question[] = [];
+    for (const page of bankQ.data?.pages ?? []) {
+      for (const q of page.questions) {
+        if (!seen.has(q.id)) { seen.add(q.id); out.push(q); }
+      }
+    }
+    return out;
+  }, [bankQ.data]);
+  const totalQuestions = bankQ.data?.pages[0]?.total ?? 0;
+  const matchedSetIds = useMemo(
+    () => new Set(bankQ.data?.pages[0]?.matched_set_ids ?? []),
+    [bankQ.data],
+  );
+
+  // 选题可能来自已经翻走的分页或全选筛选结果：保留一份见过题目的目录，保证跨页选择不丢详情与分值。
+  const catalogRef = useRef(new Map<number, Question>());
+  useEffect(() => {
+    for (const q of questions) catalogRef.current.set(q.id, q);
+  }, [questions]);
 
   const loading = setsQ.isPending || bankQ.isPending;
   const loadError = setsQ.error ?? tagsQ.error ?? foldersQ.error ?? bankQ.error;
@@ -134,6 +258,7 @@ export default function BankPage() {
   const tagMap = useMemo(() => new Map(tags.map((t) => [t.name, t] as const)), [tags]);
 
   const tagSet = useMemo(() => new Set(selTags), [selTags]);
+  const qtypeSet = useMemo(() => new Set(selQtypes), [selQtypes]);
   const setSet = useMemo(() => new Set(selSets), [selSets]);
   const needle = query.trim().toLowerCase();
 
@@ -146,6 +271,22 @@ export default function BankPage() {
       return next.length === prev.length ? prev : next;
     });
   }, [tagsQ.data]);
+
+  // 题型已不存在（例如试卷被删）时，不保留失效的已选题型。
+  useEffect(() => {
+    if (!qtypesQ.data) return;
+    const known = new Set<string>(qtypesQ.data.map((t) => t.qtype));
+    setSelQtypes((prev) => {
+      const next = prev.filter((name) => known.has(name));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [qtypesQ.data]);
+
+  // 文件夹被删除后，不让已选文件夹停在一个不存在的 id 上。
+  useEffect(() => {
+    if (!foldersQ.data || typeof folderSel !== "number") return;
+    if (!foldersQ.data.some((f) => f.id === folderSel)) setFolderSel("all");
+  }, [foldersQ.data, folderSel]);
 
   const folderSetMatches = useCallback(
     (s: SetSummary) => {
@@ -230,30 +371,24 @@ export default function BankPage() {
     [setSet, folderQuestionMatches, needle],
   );
 
-  const visibleQuestions = useMemo(
-    () => questions.filter((q) => baseQuestionMatches(q) && matchesTagBars(q)),
-    [questions, baseQuestionMatches, matchesTagBars],
-  );
-
+  // 后端已经完成筛选与排序，这里不再基于「前 200 条」做本地过滤。
+  const visibleQuestions = questions;
   /** 命中的题目所属试卷也要出现在试卷区，否则「筛出 1 份 / 20 道」和空白试卷区会打架。 */
-  const visibleQuestionSetIds = useMemo(
-    () => new Set(visibleQuestions.map((q) => q.set_id)),
-    [visibleQuestions],
-  );
+  const visibleQuestionSetIds = matchedSetIds;
 
   const visibleSets = useMemo(
     () =>
       sets.filter((s) => {
         if (!folderSetMatches(s)) return false;
         if (setSet.size > 0 && !setSet.has(s.id)) return false;
-        if (selTags.length > 0 && !visibleQuestionSetIds.has(s.id)) return false;
+        if ((selTags.length > 0 || selQtypes.length > 0) && !visibleQuestionSetIds.has(s.id)) return false;
         if (needle) {
           const hay = (s.title + " " + s.subtitle + " " + s.source + " " + (s.year ?? "")).toLowerCase();
-          if (!hay.includes(needle)) return false;
+          if (!hay.includes(needle) && !visibleQuestionSetIds.has(s.id)) return false;
         }
         return true;
       }),
-    [sets, folderSetMatches, setSet, selTags.length, needle, visibleQuestionSetIds],
+    [sets, folderSetMatches, setSet, selTags.length, selQtypes.length, needle, visibleQuestionSetIds],
   );
 
   const questionCmp = useCallback(
@@ -383,7 +518,7 @@ export default function BankPage() {
   const selectedQuestions = useMemo(() => {
     const list: Question[] = [];
     for (const id of selected) {
-      const q = questionMap.get(id);
+      const q = catalogRef.current.get(id) ?? questionMap.get(id);
       if (q) list.push(q);
     }
     return list;
@@ -419,13 +554,13 @@ export default function BankPage() {
 
   const tagBars = useMemo(() => {
     const ordered = tagGroups.slice().sort((a, b) => a.position - b.position || a.id - b.id);
-    // 固定先展示学科/题型/难度三栏；即使空栏也保留，方便一眼看出该维度还没打标。
+    // 固定先展示学科/难度两栏；题型改由结构化面板筛选，名为「题型」的旧标签组退回未归类。
     const fixed = [
       { name: "学科", color: "violet" },
-      { name: "题型", color: "teal" },
       { name: "难度", color: "amber" },
     ];
-    if (ordered.length === 0) {
+    const visibleGroups = ordered.filter((group) => group.name !== "题型");
+    if (visibleGroups.length === 0) {
       const bars = fixed.map((slot) => ({
         key: "fixed-" + slot.name,
         name: slot.name,
@@ -437,7 +572,7 @@ export default function BankPage() {
       }
       return bars;
     }
-    const byName = new Map(ordered.map((group) => [group.name, group] as const));
+    const byName = new Map(visibleGroups.map((group) => [group.name, group] as const));
     const bars = fixed.map((slot) => {
       const group = byName.get(slot.name);
       return {
@@ -448,7 +583,7 @@ export default function BankPage() {
       };
     });
     const fixedNames = new Set(fixed.map((slot) => slot.name));
-    for (const group of ordered) {
+    for (const group of visibleGroups) {
       if (fixedNames.has(group.name)) continue;
       bars.push({
         key: "group-" + group.id,
@@ -457,7 +592,8 @@ export default function BankPage() {
         tags: shownTags.filter((t) => t.group_id === group.id),
       });
     }
-    const known = new Set(ordered.map((group) => group.id));
+    // 跳过组的标签（group_id 不在 known 里）与未分组标签一起展示，仍可点击筛选。
+    const known = new Set(visibleGroups.map((group) => group.id));
     const ungrouped = shownTags.filter((t) => t.group_id == null || !known.has(t.group_id));
     if (ungrouped.length > 0) {
       bars.push({ key: "ungrouped", name: "未归类", color: "slate", tags: ungrouped });
@@ -465,22 +601,12 @@ export default function BankPage() {
     return bars;
   }, [tagGroups, shownTags]);
 
-  /** 每个标签在当前其他栏筛选下还能命中的题数；为 0 且未选中的标签置灰。 */
+  // 标签计数取全局使用量，不再基于已加载的一页题目推算，避免分页后数量忽大忽小或误置灰。
   const tagFacet = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const t of tags) counts.set(t.name, 0);
-    for (const q of questions) {
-      if (!baseQuestionMatches(q)) continue;
-      const names = new Set(q.tags);
-      for (const name of setMap.get(q.set_id)?.tags ?? []) names.add(name);
-      for (const name of names) {
-        if (!counts.has(name)) continue;
-        if (!matchesTagBars(q, tagBarOf(name))) continue;
-        counts.set(name, (counts.get(name) ?? 0) + 1);
-      }
-    }
+    for (const t of tags) counts.set(t.name, t.question_count);
     return counts;
-  }, [questions, tags, baseQuestionMatches, matchesTagBars, tagBarOf, setMap]);
+  }, [tags]);
 
   const folderSets = useMemo(() => sets.filter(folderSetMatches), [sets, folderSetMatches]);
   const unfiledCount = useMemo(() => sets.filter((s) => s.folder_id == null).length, [sets]);
@@ -492,16 +618,21 @@ export default function BankPage() {
         : folderMap.get(folderSel)?.name ?? "文件夹";
 
   const filtersActive =
-    query.trim().length > 0 || selTags.length > 0 || selSets.length > 0 || folderSel !== "all";
+    query.trim().length > 0 || selTags.length > 0 || selQtypes.length > 0 || selSets.length > 0 || folderSel !== "all";
   const showSets = display !== "questions" && visibleSets.length > 0;
   const showQuestions = display !== "sets" && visibleQuestions.length > 0;
-  const bankEmpty = sets.length === 0 && questions.length === 0;
+  const bankEmpty = sets.length === 0 && totalQuestions === 0;
+  const allFilteredSelected = totalQuestions > 0 && selectedAllKey === bankKey && selected.size === totalQuestions;
 
   const folderNameFor = (id: number | null) =>
     id == null ? "未归类" : folderMap.get(id)?.name ?? "未归类";
 
   const toggleTag = useCallback((name: string) => {
     setSelTags((prev) => (prev.includes(name) ? prev.filter((t) => t !== name) : [...prev, name]));
+  }, []);
+
+  const toggleQtype = useCallback((name: string) => {
+    setSelQtypes((prev) => (prev.includes(name) ? prev.filter((t) => t !== name) : [...prev, name]));
   }, []);
 
   const toggleSet = useCallback((id: number) => {
@@ -544,15 +675,41 @@ export default function BankPage() {
   const clearFilters = useCallback(() => {
     setQuery("");
     setSelTags([]);
+    setSelQtypes([]);
     setSelSets([]);
     setFolderSel("all");
   }, []);
+
+  /* 全选范围是当前筛选命中的全部题目（跨所有分页），而不只是已加载的 200 条。 */
+  const selectAllFiltered = useCallback(async () => {
+    if (selectingAll || totalQuestions === 0) return;
+    if (allFilteredSelected) {
+      setSelected(new Set());
+      setSelectedAllKey(null);
+      return;
+    }
+    setSelectingAll(true);
+    try {
+      const ids = await api.listBankIds({ ...serverFilters });
+      for (let i = 0; i < ids.length; i += 200) {
+        const chunk = ids.slice(i, i + 200);
+        const list = await api.getQuestions(chunk);
+        for (const q of list) catalogRef.current.set(q.id, q);
+      }
+      setSelected(new Set(ids));
+      setSelectedAllKey(bankKey);
+    } catch (e) {
+      toast.error("读取筛选结果失败：" + errorText(e));
+    } finally {
+      setSelectingAll(false);
+    }
+  }, [selectingAll, totalQuestions, allFilteredSelected, serverFilters, bankKey]);
 
   const onTagsChanged = useCallback(() => {
     void qc.invalidateQueries({ queryKey: ["tags"] });
     void qc.invalidateQueries({ queryKey: ["tagGroups"] });
     void qc.invalidateQueries({ queryKey: ["sets"] });
-    void qc.invalidateQueries({ queryKey: ["bank", "all"] });
+    void qc.invalidateQueries({ queryKey: ["bank"] });
   }, [qc]);
 
   const chooseFolder = useCallback(
@@ -576,13 +733,14 @@ export default function BankPage() {
   );
 
   const startPractice = useCallback(async () => {
-    if (busy || selectedQuestions.length === 0) return;
+    if (busy || selected.size === 0) return;
     setBusy(true);
     try {
+      const ids = Array.from(selected);
       const attemptId = await api.createAttempt({
-        questionIds: selectedQuestions.map((q) => q.id),
+        questionIds: ids,
         mode: "custom",
-        title: "自选练习 · " + selectedQuestions.length + " 题",
+        title: "自选练习 · " + ids.length + " 题",
       });
       nav("/exam/" + attemptId);
     } catch (e) {
@@ -590,7 +748,7 @@ export default function BankPage() {
     } finally {
       setBusy(false);
     }
-  }, [busy, selectedQuestions, nav]);
+  }, [busy, selected, nav]);
 
   const confirmDeleteSet = useCallback(async () => {
     const target = deleteTarget;
@@ -599,18 +757,24 @@ export default function BankPage() {
     try {
       await api.deleteSet(target.id);
       qc.removeQueries({ queryKey: ["set", target.id] });
+      for (const [id, q] of Array.from(catalogRef.current.entries())) {
+        if (q.set_id === target.id) catalogRef.current.delete(id);
+      }
       setSelected((prev) => {
         const next = new Set(prev);
-        for (const q of questions) if (q.set_id === target.id) next.delete(q.id);
+        for (const id of Array.from(next)) {
+          if (!catalogRef.current.has(id)) next.delete(id);
+        }
         return next;
       });
       setSelSets((prev) => prev.filter((id) => id !== target.id));
       setDeleteTarget(null);
       toast.success("已删除试卷");
       void qc.invalidateQueries({ queryKey: ["sets"] });
-      void qc.invalidateQueries({ queryKey: ["bank", "all"] });
+      void qc.invalidateQueries({ queryKey: ["bank"] });
       void qc.invalidateQueries({ queryKey: ["tags"] });
       void qc.invalidateQueries({ queryKey: ["tagGroups"] });
+      void qc.invalidateQueries({ queryKey: ["qtypes"] });
       void qc.invalidateQueries({ queryKey: ["folders"] });
       void qc.invalidateQueries({ queryKey: ["records"] });
       void qc.invalidateQueries({ queryKey: ["mistakes"] });
@@ -755,6 +919,16 @@ export default function BankPage() {
     }
   }, [basketOpen]);
 
+  // 返回题库（例如从「查看试卷」或练习页回来）时保留上次的筛选与显示状态。
+  useEffect(() => {
+    try {
+      const view: BankView = { query, display, sort, selTags, selQtypes, selSets, folderSel, density };
+      sessionStorage.setItem(VIEW_KEY, JSON.stringify(view));
+    } catch {
+      /* 隐私模式下只在本页生效 */
+    }
+  }, [query, display, sort, selTags, selQtypes, selSets, folderSel, density]);
+
   useEffect(() => {
     if (!menu) return;
     const onDown = (e: MouseEvent) => {
@@ -780,7 +954,9 @@ export default function BankPage() {
     void setsQ.refetch();
     void tagsQ.refetch();
     void tagGroupsQ.refetch();
+    void qtypesQ.refetch();
     void foldersQ.refetch();
+    void draftsQ.refetch();
     void bankQ.refetch();
   };
 
@@ -792,7 +968,7 @@ export default function BankPage() {
     }
   };
 
-  /** PaperView 的题号只是 span；在容器捕获点击，去速查定位这道题。 */
+  /** PaperView 的题号只是 span；在容器捕获点击，去查看试卷定位这道题。 */
   const onPaperClick = (e: ReactMouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement;
     if (!target.closest(".paper-q-no")) return;
@@ -827,6 +1003,8 @@ export default function BankPage() {
   const renderSetCard = (s: SetSummary) => {
     const editing = editingId === s.id;
     const folderName = folderNameFor(s.folder_id);
+    const draft = draftBySet.get(s.id);
+    const savedAt = draft ? fmtTime(draft.last_saved_at ?? draft.started_at) : "";
     return (
       <article className="bk-set-card" key={s.id} aria-label={s.title}>
         <div className="bk-set-top">
@@ -930,14 +1108,49 @@ export default function BankPage() {
         </div>
 
         <div className="bk-set-foot">
-          <Button size="sm" variant="primary" onClick={() => nav("/sets/" + s.id + "/exam")}>
-            <Play size={13} aria-hidden="true" />
-            开始练习
-          </Button>
-          <Button size="sm" onClick={() => nav("/sets/" + s.id + "/answers")}>
-            <ListChecks size={13} aria-hidden="true" />
-            速查与整理
-          </Button>
+          {draft ? (
+            <div
+              title={"上次保存 " + savedAt}
+              style={{
+                display: "grid",
+                gap: 1,
+                minWidth: 0,
+                marginRight: "auto",
+                color: "var(--text-3)",
+                fontSize: 10.5,
+                fontWeight: 650,
+                lineHeight: 1.35,
+                whiteSpace: "nowrap",
+                fontVariantNumeric: "tabular-nums",
+              }}
+            >
+              <span>已答 {draft.answered_count}/{draft.question_count}</span>
+              <span>保存 {savedAt}</span>
+            </div>
+          ) : null}
+          {draft ? (
+            <>
+              <Button size="sm" variant="primary" onClick={() => nav("/exam/" + draft.id)}>
+                <Play size={13} aria-hidden="true" />
+                继续练习
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => nav("/sets/" + s.id + "/answers")}>
+                <ListChecks size={13} aria-hidden="true" />
+                查看试卷
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button size="sm" variant="primary" onClick={() => setPracticeTarget({ setId: s.id, restart: false })}>
+                <Play size={13} aria-hidden="true" />
+                开始练习
+              </Button>
+              <Button size="sm" onClick={() => nav("/sets/" + s.id + "/answers")}>
+                <ListChecks size={13} aria-hidden="true" />
+                查看试卷
+              </Button>
+            </>
+          )}
         </div>
       </article>
     );
@@ -953,7 +1166,7 @@ export default function BankPage() {
           <div className="sub">
             {loading
               ? "正在读取题库…"
-              : sets.length + " 份试卷 · " + questions.length + " 道题" + (filtersActive ? " · 筛出 " + visibleSets.length + " 份 / " + visibleQuestions.length + " 道" : "")}
+              : sets.length + " 份试卷 · " + (filtersActive ? "筛出 " + visibleSets.length + " 份 / " + totalQuestions + " 道题" : totalQuestions + " 道题") + (visibleQuestions.length < totalQuestions ? " · 已加载 " + visibleQuestions.length : "")}
             {selected.size > 0 ? " · 已选 " + selected.size + " 题" : ""}
           </div>
         </div>
@@ -1004,7 +1217,7 @@ export default function BankPage() {
         <span className="bk-picked">已选 <b>{selected.size}</b> 题</span>
         <Button variant="primary" size="sm" onClick={startPractice} disabled={selected.size === 0 || busy}>
           {busy ? <Loader2 size={14} className="bk-spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
-          开始练习
+          练习所选
         </Button>
       </div>
 
@@ -1026,6 +1239,12 @@ export default function BankPage() {
           {selTags.map((t) => (
             <button type="button" className="bk-fchip" key={t} onClick={() => toggleTag(t)} title={"取消标签 " + tagLabel(t)}>
               {tagLabel(t)}
+              <X size={11} aria-hidden="true" />
+            </button>
+          ))}
+          {selQtypes.map((t) => (
+            <button type="button" className="bk-fchip" key={"qtype-" + t} onClick={() => toggleQtype(t)} title={"取消题型 " + qtypeLabel(t)}>
+              题型 · {qtypeLabel(t)}
               <X size={11} aria-hidden="true" />
             </button>
           ))}
@@ -1051,6 +1270,41 @@ export default function BankPage() {
 
       <div className="bk-layout" data-basket={basketOpen ? "open" : "closed"}>
         <aside className="bk-side" aria-label="题库筛选">
+          <section className="panel bk-filter">
+            <div className="bk-filter-head">
+              <h3>
+                题型
+                <span className="bk-filter-n">{selQtypes.length > 0 ? selQtypes.length + " 已选" : qtypes.length}</span>
+              </h3>
+              {selQtypes.length > 0 ? (
+                <div className="bk-head-acts">
+                  <button type="button" className="bk-link" onClick={() => setSelQtypes([])}>清除</button>
+                </div>
+              ) : null}
+            </div>
+            <div className="bk-tags" style={{ marginTop: 8 }}>
+              {qtypesQ.isPending ? <div className="bk-tag-empty">正在读取…</div> : null}
+              {qtypesQ.isError ? <div className="bk-tag-empty">题型读取失败</div> : null}
+              {qtypesQ.isSuccess && qtypes.length === 0 ? <div className="bk-tag-empty">暂无题型</div> : null}
+              {qtypes.map((t) => {
+                const on = qtypeSet.has(t.qtype);
+                return (
+                  <button
+                    type="button"
+                    key={t.qtype}
+                    className="bk-tag"
+                    data-on={on}
+                    aria-pressed={on}
+                    onClick={() => toggleQtype(t.qtype)}
+                  >
+                    <span className="bk-tag-name">{qtypeLabel(t.qtype)}</span>
+                    <span className="bk-tag-n">{t.count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
           <section className="panel bk-filter">
             <div className="bk-filter-head">
               <h3>
@@ -1320,7 +1574,7 @@ export default function BankPage() {
             <div className="empty bk-empty">
               <div className="bk-empty-icon" aria-hidden="true"><BookOpen size={22} /></div>
               <h3>{bankEmpty ? "题库还是空的" : "没有符合条件的结果"}</h3>
-              <p className="small muted">{bankEmpty ? "从导入开始，把第一份试卷放进来。" : "换个标签、清空试卷选择，或者取消文件夹筛选。"}</p>
+              <p className="small muted">{bankEmpty ? "从导入开始，把第一份试卷放进来。" : "换个标签或题型、清空试卷选择，或者取消文件夹筛选。"}</p>
               <div className="bk-empty-acts">
                 {!bankEmpty ? <Button size="sm" onClick={clearFilters}>清空筛选</Button> : null}
                 <Button size="sm" variant={bankEmpty ? "primary" : "soft"} onClick={() => nav("/import")}>
@@ -1354,9 +1608,17 @@ export default function BankPage() {
                   <div className="bk-sec-head">
                     <div className="bk-sec-title">
                       <h2>题目</h2>
-                      <span className="bk-sec-count">{visibleQuestions.length} 道 · {selected.size} 已选</span>
+                      <span className="bk-sec-count">{totalQuestions} 道 · {selected.size} 已选{visibleQuestions.length < totalQuestions ? " · 已加载 " + visibleQuestions.length : ""}</span>
                     </div>
                     <div className="bk-sec-acts">
+                      <button
+                        type="button"
+                        className="bk-link"
+                        onClick={() => void selectAllFiltered()}
+                        disabled={selectingAll || totalQuestions === 0}
+                      >
+                        {selectingAll ? "正在读取筛选结果…" : allFilteredSelected ? "取消全选筛选结果" : `全选筛选结果（${totalQuestions}）`}
+                      </button>
                       <div className="seg bk-density" role="group" aria-label="题干显示方式">
                         <button type="button" data-on={density === "brief"} onClick={() => setDensity("brief")}>简要</button>
                         <button type="button" data-on={density === "detail"} onClick={() => setDensity("detail")}>详细</button>
@@ -1423,7 +1685,7 @@ export default function BankPage() {
                                         className="bk-link"
                                         onClick={() => nav("/sets/" + b.set.id + "/answers")}
                                       >
-                                        速查与整理
+                                        查看试卷
                                       </button>
                                     </div>
                                   }
@@ -1454,7 +1716,7 @@ export default function BankPage() {
                               {picked > 0 ? <span className="chip chip-accent">{picked} 已选</span> : null}
                             </div>
                             <div className="bk-qset-acts">
-                              <button type="button" className="bk-link" onClick={() => nav("/sets/" + g.id + "/answers")}>速查与整理</button>
+                              <button type="button" className="bk-link" onClick={() => nav("/sets/" + g.id + "/answers")}>查看试卷</button>
                               <button type="button" className="bk-link" onClick={() => toggleGroup(g.questions)}>{allOn ? "取消全选" : "全选"}</button>
                             </div>
                           </div>
@@ -1476,7 +1738,7 @@ export default function BankPage() {
                                   <button
                                     type="button"
                                     className="bk-brow-no"
-                                    title="到速查与整理查看这道题"
+                                    title="查看试卷中的这道题"
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       nav("/sets/" + q.set_id + "/answers?q=" + q.id);
@@ -1499,6 +1761,19 @@ export default function BankPage() {
                       );
                     })
                   )}
+                  {bankQ.hasNextPage ? (
+                    <div style={{ display: "flex", justifyContent: "center", padding: "16px 0" }}>
+                      <Button
+                        size="sm"
+                        variant="soft"
+                        onClick={() => void bankQ.fetchNextPage()}
+                        disabled={bankQ.isFetchingNextPage}
+                      >
+                        {bankQ.isFetchingNextPage ? <Loader2 size={14} className="bk-spin" aria-hidden="true" /> : null}
+                        {bankQ.isFetchingNextPage ? "加载中…" : `加载更多（已加载 ${visibleQuestions.length} / ${totalQuestions}）`}
+                      </Button>
+                    </div>
+                  ) : null}
                 </section>
               ) : null}
             </>
@@ -1556,7 +1831,7 @@ export default function BankPage() {
             <div className="bk-basket-foot">
               <Button variant="primary" onClick={startPractice} disabled={selected.size === 0 || busy}>
                 {busy ? <Loader2 size={15} className="bk-spin" aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
-                开始练习
+                练习所选
               </Button>
               <Button variant="ghost" size="sm" onClick={() => setSelected(new Set())} disabled={selected.size === 0}>清空</Button>
             </div>
@@ -1601,6 +1876,20 @@ export default function BankPage() {
           ))}
           {folders.length === 0 ? <div className="bk-menu-empty">还没有自定义文件夹</div> : null}
           <div className="bk-menu-sep" role="separator" />
+          {draftBySet.get(menu.setId) ? (
+            <button
+              type="button"
+              className="bk-menu-item"
+              role="menuitem"
+              onClick={() => {
+                setPracticeTarget({ setId: menu.setId, restart: true });
+                setMenu(null);
+              }}
+            >
+              <RotateCcw size={14} aria-hidden="true" />
+              <span>重新开始</span>
+            </button>
+          ) : null}
           <button
             type="button"
             className="bk-menu-item bk-menu-danger"
@@ -1631,7 +1920,7 @@ export default function BankPage() {
               <div>
                 <b>确定删除「{deleteTarget.title}」？</b>
                 <p className="small muted">
-                  会同时删除该卷的 {deleteTarget.section_count} 个分区、{deleteTarget.question_count} 道题目、材料、练习记录与错题关联，且不可恢复。
+                  会删除该卷的 {deleteTarget.section_count} 个分区、{deleteTarget.question_count} 道题目、材料与错题关联；练习记录会保留为快照存档，仍可查看结果与解析。删题不可恢复。
                 </p>
               </div>
             </div>
@@ -1656,6 +1945,18 @@ export default function BankPage() {
           <TagBoard tags={tags} groups={tagGroups} selected={selTags} onToggle={toggleTag} onChanged={onTagsChanged} compact />
         </div>
       </Modal>
+
+      <StartPracticeDialog
+        open={practiceTarget !== null}
+        set={practiceTarget ? setMap.get(practiceTarget.setId) ?? null : null}
+        draft={practiceTarget?.restart ? draftBySet.get(practiceTarget.setId) ?? null : null}
+        onClose={() => setPracticeTarget(null)}
+        onStarted={(attemptId) => {
+          setPracticeTarget(null);
+          void qc.invalidateQueries({ queryKey: ["records"] });
+          nav("/exam/" + attemptId);
+        }}
+      />
     </div>
   );
 }

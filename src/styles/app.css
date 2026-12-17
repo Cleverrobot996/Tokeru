@@ -366,6 +366,12 @@ h1, h2, h3 { margin: 0; font-weight: 680; letter-spacing: -0.025em; line-height:
 .result-hero { display: flex; align-items: center; gap: 34px; flex-wrap: wrap; padding: 18px 22px; margin-bottom: 20px; border: 1px solid var(--line); border-radius: var(--radius-group); background: var(--surface); }
 .score-wrap { display: flex; align-items: baseline; gap: 10px; }
 .score-wrap .score-big { font-size: 62px; letter-spacing: -0.05em; }
+.score-label { font-size: 13px; font-weight: 650; color: var(--text-2); }
+.result-pending-note { margin-top: 3px; font-size: 12.5px; color: var(--warn); font-weight: 600; }
+.result-explain { margin-top: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); padding: 10px 13px; font-size: 12.5px; }
+.result-explain summary { cursor: pointer; font-weight: 650; color: var(--text-2); }
+.result-explain > div { margin-top: 8px; line-height: 1.9; color: var(--text-2); }
+.result-explain .ai-rubric { margin-bottom: 0; }
 .score-max { font-size: 14px; color: var(--text-3); }
 .result-hero .stat-row { margin-top: 0; }
 .result-hero .stat { min-width: 78px; padding: 8px 14px; background: var(--surface-2); }

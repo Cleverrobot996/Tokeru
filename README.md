@@ -21,7 +21,7 @@
 
 从 [Releases](https://github.com/Cleverrobot996/Tokeru/releases) 下载：
 
-`Tokeru_0.1.3_x64-setup.exe`
+`Tokeru_0.2.0_x64-setup.exe`
 
 ## 功能
 
@@ -32,7 +32,7 @@
 - **记录与错题**：练习记录按日期归档，可多选写进错题本；错题本支持待复习 / 已掌握 / 全部，也能直接组一套复习练习。
 - **AI 可选**：答案讲解、写作自评、评分分配、AI 判卷、标签整理、视觉分图；支持 DeepSeek、OpenAI 兼容、Anthropic 兼容、Ollama、阿里云百炼。
 - **MCP 连接**：外部 Agent 可以读题库、导出试卷、校验并写入导入、修改内容；22 个工具，附一键复制的客户端配置。详见 [docs/MCP.md](docs/MCP.md)。
-- **本地数据**：支持备份与恢复。
+- **本地数据**：备份会生成包含题库数据库、被引用听力音频（含练习快照归档的音频）与清单的迁移包；恢复先校验并暂存音频，失败时题库、记录与音频保持原状、不半途覆盖；成功时提示缺失音频，本机 AI Key 与 MCP 运行配置保留不变。
 
 ## 快速开始
 
@@ -68,7 +68,7 @@ pnpm tauri build --bundles nsis     # NSIS 安装包
 产物：
 
 - `src-tauri/target/release/tokeru.exe`
-- `src-tauri/target/release/bundle/nsis/Tokeru_0.1.3_x64-setup.exe`
+- `src-tauri/target/release/bundle/nsis/Tokeru_0.2.0_x64-setup.exe`
 
 ### 导入第一份材料
 
@@ -87,7 +87,10 @@ pnpm tauri build --bundles nsis     # NSIS 安装包
 %APPDATA%\com.tokero.app\tokero.db
 %APPDATA%\com.tokero.app\media\
 %APPDATA%\com.tokero.app\backups\
+%APPDATA%\com.tokero.app\webview\default\   # 稳定的 WebView2 本地偏好目录
 ```
+
+换电脑迁移：把 `backups` 下的整个迁移包文件夹复制到新电脑同一位置，再在「设置 → 数据与备份」里恢复。迁移包内含 `tokero.db`、`media/` 中被题库或练习快照引用的听力音频和 `manifest.json`；旧版仅含数据库的 `.db` 备份仍可恢复，但不会带回音频。恢复不会回滚本机的 AI Key 与 MCP 开关/端口/只读/Token。恢复是整体生效的：会先检查所有音频目标并暂存文件，任何一步失败（包括第二个音频写入失败）都会还原数据库、记录与音频，并报告失败原因；建议备份前先关闭正在使用音频的其他程序。
 
 开发或自动化测试可用环境变量 `TOKERU_DATA_DIR` 指向独立目录：
 

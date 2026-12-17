@@ -42,6 +42,73 @@ fn write_startup_log(msg: &str) -> Option<PathBuf> {
     std::fs::write(&path, body).ok().map(|_| path)
 }
 
+fn copy_profile_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_profile_dir(&from, &to)?;
+        } else if from.is_file() {
+            let _ = std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// WebView2 的用户数据目录必须跨进程稳定，localStorage 里的排版、题目标记、侧栏与主题偏好才不会每次重启丢失。
+/// 兼容旧版按 PID 命名的目录：首次升级时把最近一份有效配置迁到稳定目录，再清理旧的数字目录。
+fn prepare_webview_dir(data_dir: &Path) -> PathBuf {
+    let mut root = data_dir.join("webview");
+    if std::fs::create_dir_all(&root).is_err() {
+        /* 数据目录可写但 webview 子目录不行时，退到临时目录的稳定位置，不阻断启动。 */
+        root = std::env::temp_dir().join("Tokeru").join("webview");
+        let _ = std::fs::create_dir_all(&root);
+    }
+    let stable = root.join("default");
+    let stable_ready = std::fs::read_dir(&stable).map(|mut it| it.next().is_some()).unwrap_or(false);
+    let mut legacy_dirs: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() && !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
+                let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                legacy_dirs.push((modified, path));
+            }
+        }
+    }
+    let mut migrated_ok = stable_ready;
+    if !stable_ready {
+        legacy_dirs.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((_, latest)) = legacy_dirs.first() {
+            // 先完整复制到临时目录，成功后再改名；中途失败不会留下半份配置被下次启动误用。
+            let staging = root.join(format!(".migrating-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&staging);
+            if copy_profile_dir(latest, &staging).is_ok() {
+                let _ = std::fs::remove_dir_all(&stable);
+                if std::fs::rename(&staging, &stable).is_ok() {
+                    migrated_ok = true;
+                } else {
+                    let _ = std::fs::remove_dir_all(&staging);
+                }
+            } else {
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+        }
+    }
+    if migrated_ok && !legacy_dirs.is_empty() {
+        // 迁移成功或稳定目录已有配置后，旧 PID 目录仅占空间，保留会不断膨胀。
+        if !stable_ready || migrated_ok {
+            for (_, dir) in &legacy_dirs {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+    stable
+}
+
 #[cfg(windows)]
 fn show_startup_error(msg: &str) {
     use std::os::windows::ffi::OsStrExt;
@@ -114,22 +181,32 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     app.manage(db);
     app.manage(mcp::McpManager::new());
-    let mut webview_dir = data_dir.join("webview").join(std::process::id().to_string());
-    if std::fs::create_dir_all(&webview_dir).is_err() {
-        /* 数据目录可写但 webview 子目录不行时，退到临时目录，不阻断启动。 */
-        webview_dir = std::env::temp_dir().join("Tokeru").join("webview").join(std::process::id().to_string());
-        std::fs::create_dir_all(&webview_dir)?;
-    }
+    let webview_dir = prepare_webview_dir(&data_dir);
     let handle = app.handle().clone();
     tauri::async_runtime::spawn(async move { mcp::boot(handle).await; });
 
-    tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
-        .title("Tokeru")
-        .inner_size(1440.0, 920.0)
-        .min_inner_size(1080.0, 700.0)
-        .data_directory(webview_dir)
-        .disable_drag_drop_handler()
-        .build()?;
+    let mut build_window = |dir: PathBuf| -> Result<(), String> {
+        tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+            .title("Tokeru")
+            .inner_size(1440.0, 920.0)
+            .min_inner_size(1080.0, 700.0)
+            .data_directory(dir)
+            .disable_drag_drop_handler()
+            .build()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    if let Err(first_err) = build_window(webview_dir.clone()) {
+        /* 多开或配置目录被占用时，退回本次进程独立目录，保证第二个窗口也能打开；不影响主实例的稳定配置。 */
+        let mut fallback = data_dir.join("webview").join(format!("instance-{}", std::process::id()));
+        if std::fs::create_dir_all(&fallback).is_err() {
+            fallback = std::env::temp_dir().join("Tokeru").join("webview").join(format!("instance-{}", std::process::id()));
+            std::fs::create_dir_all(&fallback).map_err(|e| boxed(e.to_string()))?;
+        }
+        if let Err(second_err) = build_window(fallback) {
+            return Err(boxed(format!("创建窗口失败：{first_err}；备用目录也失败：{second_err}")));
+        }
+    }
     Ok(())
 }
 
@@ -154,13 +231,21 @@ pub fn run() {
             commands::list_sets,
             commands::get_set,
             commands::list_bank,
+            commands::list_bank_ids,
+            commands::list_qtypes,
+            commands::get_questions,
             commands::create_attempt,
             commands::resume_attempt,
+            commands::restart_attempt,
             commands::get_attempt,
             commands::save_answer,
             commands::submit_attempt,
             commands::self_grade,
+            commands::set_attempt_timer,
             commands::list_records,
+            commands::get_home_overview,
+            commands::list_drafts,
+            commands::list_record_ids,
             commands::delete_attempt,
             commands::list_mistakes,
             commands::collect_mistakes,
@@ -202,10 +287,12 @@ pub fn run() {
             commands::assign_folder,
             commands::backup_now,
             commands::list_backups,
+            commands::backup_dir,
             commands::restore_backup,
             commands::preview_import,
             commands::confirm_import,
             commands::undo_import,
+            commands::get_import_batch,
             commands::media_path
         ])
         .run(tauri::generate_context!())

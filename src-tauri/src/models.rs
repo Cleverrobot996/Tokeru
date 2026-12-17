@@ -1,3 +1,4 @@
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -24,10 +25,16 @@ pub struct TagInfo {
     pub name: String,
     pub set_count: i64,
     pub question_count: i64,
-    /// 标签栏（学科/题型/难度或自定义栏）；未归类时为空。
+    /// 标签栏（学科/难度或自定义栏）；未归类时为空。
     pub group_id: Option<i64>,
     pub group_name: String,
     pub group_color: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct QTypeInfo {
+    pub qtype: String,
+    pub count: i64,
 }
 
 #[derive(Serialize, Clone)]
@@ -69,7 +76,7 @@ pub struct Material {
     pub content: String,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, JsonSchema, Debug)]
 pub struct OptionItem {
     pub key: String,
     pub text: String,
@@ -129,6 +136,10 @@ pub struct AttemptSummary {
     pub max_score: i64,
     pub question_count: i64,
     pub answered_count: i64,
+    /// 已作答但尚未判分的题数。
+    pub pending_count: i64,
+    /// 最近一次保存作答的时间（进行中练习用于排序与「续做」入口）。
+    pub last_saved_at: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -140,7 +151,38 @@ pub struct AttemptDetail {
     pub sections: Vec<Section>,
     pub materials: Vec<Material>,
     pub time_limit: i64,
+    /// 持久化的倒计时截止时刻（Unix 毫秒，UTC）；不限时为 None。
+    pub timer_deadline_ms: Option<i64>,
     pub set: Option<SetSummary>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct AttemptTimer {
+    pub time_limit: i64,
+    pub timer_deadline_ms: Option<i64>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct RecordPage {
+    pub total: i64,
+    pub records: Vec<AttemptSummary>,
+}
+
+/// 首页待办概览：数量按全库状态统计，列表只带最近的条目，不受记录分页窗口影响。
+#[derive(Serialize, Clone)]
+pub struct HomeOverview {
+    pub in_progress_count: i64,
+    pub pending_attempt_count: i64,
+    pub pending_question_count: i64,
+    pub drafts: Vec<AttemptSummary>,
+    pub pending_attempts: Vec<AttemptSummary>,
+    pub recent_done: Vec<AttemptSummary>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct RestoreResult {
+    pub missing_media: Vec<String>,
+    pub restored_media: i64,
 }
 
 #[derive(Serialize, Clone)]
@@ -156,6 +198,7 @@ pub struct Mistake {
     pub last_correct_at: Option<String>,
     pub status: String,
     pub origin: String,
+    pub manual_added: bool,
     pub due_at: String,
     pub note: String,
 }
@@ -165,6 +208,7 @@ pub struct BankFilters {
     pub set_id: Option<i64>,
     pub section_id: Option<i64>,
     pub qtype: Option<String>,
+    pub qtypes: Option<Vec<String>>,
     pub tag: Option<String>,
     pub q: Option<String>,
     pub sort: Option<String>,
@@ -173,12 +217,19 @@ pub struct BankFilters {
     pub set_ids: Option<Vec<i64>>,
     pub tags: Option<Vec<String>>,
     pub limit: Option<i64>,
+    pub offset: Option<i64>,
+    /// 只取归属未分类（试卷未归档到文件夹）的题目。
+    pub unfiled: Option<bool>,
+    /// 只取指定题目 ID（用于跨页批量选中后的详情补全）。
+    pub ids: Option<Vec<i64>>,
 }
 
 #[derive(Serialize, Clone)]
 pub struct BankResult {
     pub total: i64,
     pub questions: Vec<Question>,
+    /// 当前筛选条件命中的全部题目所属试卷（不受分页影响）。
+    pub matched_set_ids: Vec<i64>,
 }
 
 #[derive(Serialize, Clone)]
@@ -241,9 +292,11 @@ pub struct AiConfigInput {
     pub thinking: Option<bool>,
 }
 
-/// 一题的分值分配。number 对应题库里的题号，points 是最终分值。
+/// 一题的分值分配。question_id 是内部编辑定位题目的唯一依据；number 仅用于显示与旧调用兼容。
 #[derive(Serialize, Deserialize, Clone)]
 pub struct ScoreItem {
+    #[serde(default)]
+    pub question_id: Option<i64>,
     pub number: i64,
     pub points: i64,
     #[serde(default)]
@@ -280,6 +333,17 @@ pub struct GradeAttemptResult {
     pub items: Vec<GradeItemResult>,
     /// AI 未返回结果的题号；这些题保持原状态，可再次点判卷。
     pub missing: Vec<i64>,
+    /// AI 已返回、但写入前发现已被手工评分或评分版本变化的题；保留现有评分。
+    pub skipped: Vec<GradeSkippedItem>,
+}
+
+/// AI 判卷中因并发修改而跳过的题目，用于批次反馈。
+#[derive(Serialize, Clone)]
+pub struct GradeSkippedItem {
+    pub question_id: i64,
+    pub number: i64,
+    pub label: String,
+    pub reason: String,
 }
 
 /// 自动分图时发给视觉模型的题目概要。
@@ -313,4 +377,11 @@ pub struct ImportPreview {
     pub sections: Vec<Section>,
     /// 预览用的规范材料（同上）。
     pub materials: Vec<Material>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct ImportedBatch {
+    pub batch_id: i64,
+    pub set_id: i64,
+    pub title: String,
 }

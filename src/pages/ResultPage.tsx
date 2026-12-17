@@ -1,26 +1,35 @@
-import { useMemo, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useEffect, useMemo, useState } from "react";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, CheckCircle2, RotateCcw, Save, Sparkles, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../lib/api";
-import type { AttemptQuestion } from "../lib/types";
+import type { AttemptQuestion, GradeAttemptResult, Mistake } from "../lib/types";
 import { Button, Chip, Markdown } from "../components/ui";
+import StartPracticeDialog from "../components/StartPracticeDialog";
 import { answerText, qtypeLabel } from "../lib/labels";
+import { answerState } from "../lib/attemptState";
 import { richInlineHtml, richStemHtml, richTextHtml } from "../lib/richText";
 
-type Filter = "all" | "wrong" | "unanswered" | "pending";
+type Filter = "all" | "wrong" | "unanswered" | "pending" | "partial";
+const FILTERS: Filter[] = ["all", "wrong", "unanswered", "pending", "partial"];
 
 export default function ResultPage() {
   const { attemptId } = useParams();
   const id = Number(attemptId);
   const nav = useNavigate();
+  const loc = useLocation();
+  const [params] = useSearchParams();
   const qc = useQueryClient();
+  const initialFilter = params.get("filter") as Filter | null;
   const q = useQuery({ queryKey: ["attempt", id], queryFn: () => api.getAttempt(id) });
-  const [filter, setFilter] = useState<Filter>("all");
+  const mistakesQ = useQuery({ queryKey: ["mistakes"], queryFn: api.listMistakes, enabled: q.data?.mode === "review" });
+  const [filter, setFilter] = useState<Filter>(initialFilter && FILTERS.includes(initialFilter) ? initialFilter : "all");
   const [picked, setPicked] = useState<Set<number>>(new Set());
   const [saving, setSaving] = useState(false);
   const [grading, setGrading] = useState(false);
+  const [gradeReport, setGradeReport] = useState<GradeAttemptResult | null>(null);
+  const [againOpen, setAgainOpen] = useState(false);
 
   const groups = useMemo(() => {
     if (!q.data) return [];
@@ -29,22 +38,37 @@ export default function ResultPage() {
       .filter((g) => g.questions.length > 0);
   }, [q.data]);
 
+  const pendingList = useMemo(
+    () => (q.data?.questions ?? []).filter((x) => answerState(x).key === "pending"),
+    [q.data],
+  );
+  const mistakeByQuestion = useMemo(() => {
+    const map = new Map<number, Mistake>();
+    for (const m of mistakesQ.data ?? []) map.set(m.question_id, m);
+    return map;
+  }, [mistakesQ.data]);
+  useEffect(() => {
+    if (filter === "pending" && q.data && !q.isFetching && pendingList.length === 0) setFilter("all");
+  }, [filter, q.data, q.isFetching, pendingList.length]);
+
   if (q.isLoading) return <main className="page"><div className="empty">载入结果…</div></main>;
   if (!q.data) return <main className="page"><div className="empty">结果不存在。</div></main>;
 
   const a = q.data;
-  const wrong = a.questions.filter((x) => x.is_correct === 0);
-  const unanswered = a.questions.filter((x) => !x.answer_raw?.trim());
-  const pending = a.questions.filter((x) => x.graded_by === "pending" || (x.is_correct === null && Boolean(x.answer_raw?.trim())));
-  const isPending = (x: AttemptQuestion) => x.graded_by === "pending" || (x.is_correct === null && Boolean(x.answer_raw?.trim()));
-  const visible = (list: AttemptQuestion[]) =>
-    list.filter(
-      (x) =>
-        filter === "all" ||
-        (filter === "wrong" && x.is_correct === 0) ||
-        (filter === "unanswered" && !x.answer_raw?.trim()) ||
-        (filter === "pending" && isPending(x)),
-    );
+  const stateOf = (x: AttemptQuestion) => answerState(x).key;
+  const wrong = a.questions.filter((x) => stateOf(x) === "zero");
+  const partial = a.questions.filter((x) => stateOf(x) === "partial");
+  const unanswered = a.questions.filter((x) => stateOf(x) === "unanswered");
+  const pending = a.questions.filter((x) => stateOf(x) === "pending");
+  const right = a.questions.filter((x) => stateOf(x) === "full");
+  const confirmed = a.questions.reduce((sum, x) => (stateOf(x) === "pending" ? sum : sum + (x.score ?? 0)), 0);
+  const pendingPotential = pending.reduce((sum, x) => sum + x.points, 0);
+  const regradable = a.questions.filter((x) => ["short_answer", "writing", "dictation"].includes(x.qtype) && Boolean(x.answer_raw?.trim()));
+  const visible = (list: AttemptQuestion[]) => list.filter((x) => filter === "all" || stateOf(x) === filter);
+  function back() {
+    if (loc.key !== "default") nav(-1);
+    else nav("/records");
+  }
 
   function toggle(qid: number) {
     setPicked((prev) => {
@@ -59,9 +83,10 @@ export default function ResultPage() {
     if (!picked.size) return;
     setSaving(true);
     try {
-      await api.collectMistakes(Array.from(picked), "result");
-      toast.success(`已加入错题本：${picked.size} 题`);
+      await api.collectMistakes(Array.from(picked), "manual");
+      toast.success(`已加入复练清单：${picked.size} 题`);
       setPicked(new Set());
+      await qc.invalidateQueries({ queryKey: ["mistakes"] });
     } catch (e) {
       toast.error(`加入失败：${e}`);
     } finally {
@@ -69,13 +94,58 @@ export default function ResultPage() {
     }
   }
 
-  async function aiGrade() {
+  async function collectAllWrong() {
+    if (!wrong.length || saving) return;
+    setSaving(true);
+    try {
+      await api.collectMistakes(wrong.map((x) => x.id), "result", id);
+      toast.success(`已收录错题：${wrong.length} 题`);
+      await qc.invalidateQueries({ queryKey: ["mistakes"] });
+    } catch (e) {
+      toast.error(`收录失败：${e}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function focusPending() {
+    setFilter("pending");
+    const first = pending[0];
+    if (!first) return;
+    window.setTimeout(() => document.getElementById(`rq-${first.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" }), 40);
+  }
+
+  async function master(mistakeId: number) {
+    try {
+      await api.setMistakeStatus(mistakeId, "mastered");
+      await qc.invalidateQueries({ queryKey: ["mistakes"] });
+      toast.success("已标为已掌握");
+    } catch (e) {
+      toast.error("更新失败：" + String(e));
+    }
+  }
+
+  async function runAiGrade(onlyPending: boolean) {
     setGrading(true);
     try {
-      const r = await api.aiGradeAttempt(id, true);
-      toast.success(r.graded ? `AI 已判 ${r.graded} 题${r.missing.length ? `，${r.missing.length} 题未返回` : ""}` : "没有需要判的主观题。");
-      await qc.invalidateQueries({ queryKey: ["attempt", id] });
-      await qc.invalidateQueries({ queryKey: ["records"] });
+      const r = await api.aiGradeAttempt(id, onlyPending);
+      setGradeReport(r);
+      const skipped = r.skipped?.length ?? 0;
+      const missing = r.missing?.length ?? 0;
+      const parts: string[] = [];
+      if (r.graded) parts.push(`AI 已判 ${r.graded} 题`);
+      if (missing) parts.push(`${missing} 题未返回`);
+      if (skipped) parts.push(`跳过 ${skipped} 题，保留现有评分`);
+      if (parts.length) {
+        if (r.graded) toast.success(parts.join("；"));
+        else toast.warning(parts.join("；"));
+      } else {
+        toast.message("没有需要判的主观题。");
+      }
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["attempt", id] }),
+        qc.invalidateQueries({ queryKey: ["records"] }),
+      ]);
     } catch (e) {
       toast.error(String(e));
     } finally {
@@ -83,18 +153,37 @@ export default function ResultPage() {
     }
   }
 
-  async function grade(questionId: number, score: number) {
-    await api.selfGrade(id, questionId, score);
-    await qc.invalidateQueries({ queryKey: ["attempt", id] });
+  function aiGrade() {
+    return runAiGrade(true);
   }
 
-  /* 再做一次 = 拿同一批题新建一条练习，而不是回到旧记录继续改。 */
-  async function again() {
+  function aiRegrade() {
+    const ok = window.confirm("用 AI 重新评定已作答的主观题？这会覆盖原有的自评或 AI 评分；重判期间你新改的评分会自动保留。");
+    if (!ok) return;
+    void runAiGrade(false);
+  }
+
+  async function grade(questionId: number, score: number) {
     try {
-      const payload =
-        a.set_id && a.mode === "exam"
-          ? { setId: a.set_id, mode: "exam" }
-          : { questionIds: a.questions.map((x) => x.id), mode: a.mode, title: a.title };
+      await api.selfGrade(id, questionId, score);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["attempt", id] }),
+        qc.invalidateQueries({ queryKey: ["records"] }),
+      ]);
+    } catch (e) {
+      toast.error("评分失败：" + String(e));
+    }
+  }
+
+  async function again() {
+    if (a.set_id && a.mode === "exam" && a.set) {
+      setAgainOpen(true);
+      return;
+    }
+    try {
+      const payload = a.set_id && a.mode === "exam"
+        ? { setId: a.set_id, mode: "exam" }
+        : { questionIds: a.questions.map((x) => x.id), mode: a.mode, title: a.title };
       const next = await api.createAttempt(payload);
       nav("/exam/" + next);
     } catch (e) {
@@ -102,12 +191,12 @@ export default function ResultPage() {
     }
   }
 
-  const right = a.questions.filter((x) => x.is_correct === 1).length;
+  const primaryPending = pending.length > 0;
 
   return (
     <main className="page">
-      <Button variant="ghost" size="sm" style={{ paddingLeft: 0, marginBottom: 8 }} onClick={() => nav("/records")}>
-        <ArrowLeft size={15} /> 练习记录
+      <Button variant="ghost" size="sm" style={{ paddingLeft: 0, marginBottom: 8 }} onClick={back}>
+        <ArrowLeft size={15} /> 返回
       </Button>
 
       <div className="page-head">
@@ -116,28 +205,73 @@ export default function ResultPage() {
           <div className="sub">{a.title} · {a.finished_at ? `交卷 ${a.finished_at}` : "进行中"} · 共 {a.question_count} 题</div>
         </div>
         <div className="acts">
-          <Button onClick={() => nav("/records")}>全部记录</Button>
-          {pending.length ? (
-            <Button onClick={aiGrade} disabled={grading}>
-              <Sparkles size={15} /> {grading ? "AI 判卷中…" : `AI 判卷 ${pending.length}`}
-            </Button>
-          ) : null}
-          <Button variant="primary" onClick={again}><RotateCcw size={15} /> 再做一次</Button>
+          {primaryPending ? (
+            <>
+              <Button variant="primary" onClick={focusPending}>完成评分 {pending.length}</Button>
+              <Button onClick={aiGrade} disabled={grading}>
+                <Sparkles size={15} /> {grading ? "AI 判卷中…" : `AI 判卷 ${pending.length}`}
+              </Button>
+              <Button variant="ghost" onClick={again}><RotateCcw size={15} /> 再做一次</Button>
+            </>
+          ) : (
+            <>
+              {wrong.length > 0 ? (
+                <Button variant="primary" onClick={() => void collectAllWrong()} disabled={saving}>
+                  <Save size={15} /> {saving ? "收录中…" : `收录本次错题 ${wrong.length}`}
+                </Button>
+              ) : (
+                <Button variant="primary" onClick={again}><RotateCcw size={15} /> 再做一次</Button>
+              )}
+              {regradable.length ? (
+                <Button onClick={aiRegrade} disabled={grading} title="覆盖已有的自评或 AI 评分；重判期间新提交的自评会保留">
+                  <Sparkles size={15} /> {grading ? "AI 重判中…" : `AI 重判 ${regradable.length}`}
+                </Button>
+              ) : null}
+              {wrong.length > 0 ? (
+                <Button variant="ghost" onClick={again}><RotateCcw size={15} /> 再做一次</Button>
+              ) : null}
+            </>
+          )}
         </div>
       </div>
 
       <div className="result-hero">
-        <div className="score-wrap">
-          <span className="score-big">{a.total_score.toFixed(1)}</span>
-          <span className="score-max">/ {a.max_score} 分</span>
+        <div>
+          <div className="score-wrap">
+            {primaryPending ? <span className="score-label">已确认</span> : null}
+            <span className="score-big">{(primaryPending ? confirmed : a.total_score).toFixed(1)}</span>
+            <span className="score-max">/ {a.max_score} 分</span>
+          </div>
+          {primaryPending ? (
+            <div className="result-pending-note">还有 {pending.length} 题待评，最多加 {pendingPotential} 分</div>
+          ) : null}
         </div>
         <div className="stat-row" style={{ marginTop: 0 }}>
-          <div className="stat"><b style={{ color: "var(--ok)" }}>{right}</b><span>答对</span></div>
-          <div className="stat"><b style={{ color: "var(--bad)" }}>{wrong.length}</b><span>答错</span></div>
+          <div className="stat"><b style={{ color: "var(--ok)" }}>{right.length}</b><span>满分</span></div>
+          <div className="stat"><b style={{ color: "var(--bad)" }}>{wrong.length}</b><span>已评零分</span></div>
+          <div className="stat"><b style={{ color: "var(--warn)" }}>{partial.length}</b><span>部分得分</span></div>
+          <div className="stat"><b style={{ color: "var(--warn)" }}>{pending.length}</b><span>待评</span></div>
           <div className="stat"><b>{unanswered.length}</b><span>未答</span></div>
-          <div className="stat"><b style={{ color: "var(--warn)" }}>{pending.length}</b><span>待自评</span></div>
         </div>
       </div>
+
+      {gradeReport?.skipped?.length ? (
+        <div className="panel panel-pad" role="status" style={{ marginBottom: 14, borderColor: "var(--warn)" }}>
+          <div className="panel-head" style={{ marginBottom: 6 }}>
+            <div>
+              <div className="panel-title">AI 批次反馈：跳过 {gradeReport.skipped.length} 题</div>
+              <div className="panel-sub">这些题的现有评分已保留，AI 返回的分数没有写入。</div>
+            </div>
+          </div>
+          <div className="small" style={{ display: "grid", gap: 4 }}>
+            {gradeReport.skipped.map((item) => (
+              <div key={item.question_id}>
+                <b>{item.label || item.number}</b> · {item.reason}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
 
       <div className="result-layout">
         <aside className="result-overview">
@@ -145,13 +279,12 @@ export default function ResultPage() {
             <div className="panel-head" style={{ marginBottom: 8 }}>
               <div>
                 <div className="panel-title">题号总览</div>
-                <div className="panel-sub">颜色 = 答题情况，点题号跳转</div>
               </div>
             </div>
             <div className="legend-row">
-              <span className="small"><i className="dot dot-ok" />答对</span>
-              <span className="small"><i className="dot dot-bad" />答错</span>
-              <span className="small"><i className="dot dot-warn" />待自评</span>
+              <span className="small"><i className="dot dot-ok" />满分</span>
+              <span className="small"><i className="dot dot-bad" />已评零分</span>
+              <span className="small"><i className="dot dot-warn" />待评 / 部分得分</span>
               <span className="small"><i className="dot dot-plain" />未答</span>
             </div>
             {groups.map((g) => (
@@ -159,7 +292,8 @@ export default function ResultPage() {
                 <h4>{g.section.title}</h4>
                 <div className="num-grid">
                   {g.questions.map((x) => {
-                    const st = x.is_correct === 1 ? "correct" : x.is_correct === 0 ? "wrong" : isPending(x) ? "pending" : "";
+                    const key = stateOf(x);
+                    const st = key === "full" ? "correct" : key === "zero" ? "wrong" : key === "pending" || key === "partial" ? "pending" : "";
                     return (
                       <a
                         key={x.id}
@@ -185,15 +319,14 @@ export default function ResultPage() {
             <div className="seg">
               {([
                 ["all", `全部 ${a.question_count}`],
-                ["wrong", `错题 ${wrong.length}`],
+                ["wrong", `零分 ${wrong.length}`],
+                ["partial", `部分得分 ${partial.length}`],
+                ["pending", `待评 ${pending.length}`],
                 ["unanswered", `未答 ${unanswered.length}`],
-                ["pending", `待自评 ${pending.length}`],
               ] as [Filter, string][]).map(([k, label]) => (
                 <button key={k} data-on={filter === k} onClick={() => setFilter(k)}>{label}</button>
               ))}
             </div>
-            <div className="grow" />
-            <span className="small muted">勾选题目可批量收进错题本</span>
           </div>
 
           {groups.map((g) => {
@@ -202,16 +335,22 @@ export default function ResultPage() {
             return (
               <section key={g.section.id} style={{ marginBottom: 22 }}>
                 <div className="eyebrow" style={{ marginBottom: 8 }}>{g.section.title} · {list.length} 题</div>
-                {list.map((x) => (
-                  <ResultCard
-                    key={x.id}
-                    q={x}
-                    picked={picked.has(x.id)}
-                    onPick={() => toggle(x.id)}
-                    onGrade={(s) => grade(x.id, s)}
-                    onGoSettings={() => nav("/settings")}
-                  />
-                ))}
+                {list.map((x) => {
+                  const m = a.mode === "review" ? mistakeByQuestion.get(x.id) : undefined;
+                  return (
+                    <ResultCard
+                      key={x.id}
+                      q={x}
+                      picked={picked.has(x.id)}
+                      onPick={() => toggle(x.id)}
+                      onGrade={(s) => grade(x.id, s)}
+                      onGoSettings={() => nav("/settings")}
+                      attemptId={id}
+                      mistake={m}
+                      onMaster={m && m.status === "learning" ? () => master(m.id) : undefined}
+                    />
+                  );
+                })}
               </section>
             );
           })}
@@ -226,9 +365,16 @@ export default function ResultPage() {
           <span className="small" style={{ fontWeight: 600 }}>已选 {picked.size} 题</span>
           <Button size="sm" variant="ghost" onClick={() => setPicked(new Set())}>清空</Button>
           <div className="grow" />
-          <Button variant="primary" onClick={collect} disabled={saving}><Save size={15} /> {saving ? "写入中…" : "加入错题本"}</Button>
+          <Button variant="primary" onClick={collect} disabled={saving}><Save size={15} /> {saving ? "写入中…" : "加入复练清单"}</Button>
         </div>
       ) : null}
+
+      <StartPracticeDialog
+        open={againOpen}
+        set={a.set ?? null}
+        onClose={() => setAgainOpen(false)}
+        onStarted={(next) => { setAgainOpen(false); nav("/exam/" + next); }}
+      />
     </main>
   );
 }
@@ -239,29 +385,41 @@ function ResultCard({
   onPick,
   onGrade,
   onGoSettings,
+  attemptId,
+  mistake,
+  onMaster,
 }: {
   q: AttemptQuestion;
   picked: boolean;
   onPick: () => void;
   onGrade: (score: number) => void;
   onGoSettings: () => void;
+  attemptId: number;
+  mistake?: Mistake;
+  onMaster?: () => void;
 }) {
   const [ai, setAi] = useState<{ content: string; reasoning: string } | null>(null);
   const [aiErr, setAiErr] = useState("");
   const [aiBusy, setAiBusy] = useState(false);
   const correct = answerText(q.answer);
-  const state = q.graded_by === "ai"
-    ? "AI 已判"
-    : q.is_correct === 1 ? "正确" : q.is_correct === 0 ? "错误" : q.graded_by === "pending" ? "待自评" : "未答";
-  const tone = q.graded_by === "ai"
-    ? (q.is_correct === 1 ? "ok" : "warn")
-    : q.is_correct === 1 ? "ok" : q.is_correct === 0 ? "bad" : q.graded_by === "pending" ? "warn" : "default";
+  const info = answerState(q);
+  const state = info.tone === "ok" && q.graded_by === "ai" ? "AI 已判 · 满分" : info.label;
+  const tone = info.tone;
+  const stateClass = info.key === "full" ? "correct" : info.key === "zero" ? "wrong" : info.key === "pending" || info.key === "partial" ? "pending" : "plain";
+  const answered = Boolean(q.answer_raw?.trim());
+  const canGrade = answered && q.points > 0;
+  const subjective = q.qtype === "writing" || q.qtype === "short_answer";
+  const rubricItems = Object.entries(q.answer?.rubric ?? {}) as [string, string[]][];
+  const rubricAsk = rubricItems.length
+    ? "按下面的检查清单逐项检查我的答案，指出最该改的一处，最后给出建议分数：" +
+      rubricItems.map(([k, list]) => k + "：" + list.join("、")).join("；")
+    : "按 内容 / 结构 / 语言 三个维度逐项检查我的答案，指出最该改的一处，最后给出建议分数。";
 
   async function explain(mode: string, followup = "") {
     setAiBusy(true);
     setAiErr("");
     try {
-      const r = await api.aiExplain({ questionId: q.id, mode, customPrompt: "", followup, thinking: false });
+      const r = await api.aiExplain({ questionId: q.id, mode, customPrompt: "", followup, thinking: false, attemptId });
       setAi(r);
     } catch (e) {
       setAiErr(String(e));
@@ -271,28 +429,26 @@ function ResultCard({
   }
 
   const noAi = /未配置|未设置|api\s*key|配置/i.test(aiErr);
-  const wrong = state === "错误" || state === "未答";
-  const subjective = q.qtype === "writing" || q.qtype === "short_answer";
-  const dictationLike = q.qtype === "dictation" || q.qtype === "fill_blank" || q.qtype === "cloze";
-  const rubricItems = Object.entries(q.answer?.rubric ?? {}) as [string, string[]][];
-  const rubricAsk = rubricItems.length
-    ? "按下面的检查清单逐项给我的答案打勾或打叉，指出最该改的一处，最后给出建议分数：" +
-      rubricItems.map(([k, list]) => k + "：" + list.join("、")).join("；")
-    : "按 内容 / 结构 / 语言 三个维度逐项检查我的答案，指出最该改的一处，最后给出建议分数。";
+  const wrong = info.key === "zero" || info.key === "partial";
 
   return (
     <article
       id={`rq-${q.id}`}
-      className={`result-card st-${q.is_correct === 1 ? "correct" : q.is_correct === 0 ? "wrong" : q.graded_by === "pending" ? "pending" : "plain"}`}
+      className={`result-card st-${stateClass}`}
       style={{ scrollMarginTop: 84 }}
     >
       <div className="q-head">
         <span className="q-no">{q.label}</span>
         <Chip>{qtypeLabel(q.qtype)}</Chip>
         <Chip tone={tone as "ok" | "bad" | "warn" | "default"}>{state}</Chip>
-        <span className="small muted" style={{ marginLeft: "auto", fontVariantNumeric: "tabular-nums" }}>{(q.score ?? 0)} / {q.points} 分</span>
+        <span className="small muted" style={{ marginLeft: "auto", fontVariantNumeric: "tabular-nums" }}>
+          {info.key === "pending" ? `待评 / ${q.points} 分` : `${q.score ?? 0} / ${q.points} 分`}
+        </span>
+        {mistake && mistake.status === "learning" && onMaster ? (
+          <Button size="sm" variant="ghost" onClick={onMaster}><CheckCircle2 size={14} /> 标已掌握</Button>
+        ) : mistake?.status === "mastered" ? <Chip tone="ok">已掌握</Chip> : null}
         <label className="check small" style={{ marginLeft: 10 }}>
-          <input type="checkbox" className="checkbox" checked={picked} onChange={onPick} /> 收错题
+          <input type="checkbox" className="checkbox" checked={picked} onChange={onPick} /> 复练
         </label>
       </div>
 
@@ -332,50 +488,56 @@ function ResultCard({
         </div>
       ) : null}
 
-      {q.graded_by === "pending" && q.qtype !== "dictation" ? (
+      {canGrade ? (
         <div className="hstack" style={{ gap: 8, marginBottom: 8 }}>
-          <span className="small muted">自评（满分 {q.points}）</span>
-          <select className="select" style={{ maxWidth: 120 }} value={q.score ?? 0} onChange={(e) => onGrade(Number(e.target.value))}>
-            {Array.from({ length: q.points + 1 }, (_, i) => <option key={i} value={i}>{i} 分</option>)}
+          <span className="small muted">评分（满分 {q.points}）</span>
+          <select
+            className="select"
+            style={{ maxWidth: 140 }}
+            value={info.key === "pending" ? "" : String(q.score ?? 0)}
+            onChange={(e) => {
+              if (e.target.value === "") return;
+              onGrade(Number(e.target.value));
+            }}
+            aria-label="评分"
+          >
+            {info.key === "pending" ? <option value="">待评</option> : null}
+            {Array.from({ length: q.points + 1 }, (_, i) => <option key={i} value={String(i)}>{i} 分</option>)}
           </select>
         </div>
+      ) : null}
+
+      {q.explanation || rubricItems.length ? (
+        <details className="result-explain">
+          <summary>解析</summary>
+          {q.explanation ? <div dangerouslySetInnerHTML={{ __html: richTextHtml(q.explanation, true) }} /> : null}
+          {rubricItems.length ? (
+            <ul className="ai-rubric">
+              {rubricItems.map(([k, list]) => (
+                <li key={k}><b>{k}</b><span>{list.join("、")}</span></li>
+              ))}
+            </ul>
+          ) : null}
+        </details>
       ) : null}
 
       <div className="ai-panel no-print">
         <div className="ai-head">
           <Sparkles size={15} style={{ color: "var(--accent)" }} />
-          <b style={{ fontSize: 12.5 }}>AI 讲解</b>
-          <span className="small muted" style={{ marginLeft: 4 }}>按需展开</span>
+          <b style={{ fontSize: 12.5 }}>AI 辅助</b>
         </div>
 
         <div className="ai-presets">
-          <button className="ai-chip" type="button" onClick={() => explain("brief")} disabled={aiBusy}>简要解析</button>
-          <button className="ai-chip" type="button" onClick={() => explain("full")} disabled={aiBusy}>详细解析</button>
-          {wrong ? (
-            <button className="ai-chip" type="button" onClick={() => explain("followup", "只讲我这题错在哪、正确思路该怎么走，不要重复整段解析。")} disabled={aiBusy}>讲清错因</button>
+          <button className="ai-chip" type="button" onClick={() => explain("brief")} disabled={aiBusy}>解释题目</button>
+          <button className="ai-chip" type="button" onClick={() => explain("full")} disabled={aiBusy}>详细讲解</button>
+          {answered ? (
+            <button className="ai-chip" type="button" onClick={() => explain("analyze")} disabled={aiBusy}>分析我的作答</button>
           ) : null}
-          {subjective ? (
-            <button className="ai-chip" type="button" onClick={() => explain("followup", rubricAsk)} disabled={aiBusy}>按清单自评</button>
-          ) : null}
-          {dictationLike ? (
-            <button className="ai-chip" type="button" onClick={() => explain("followup", "把正确答案里最容易听错或写错的 3 处挑出来，讲清连读、拼写与词形变化。")} disabled={aiBusy}>易错点</button>
+          {subjective && answered ? (
+            <button className="ai-chip" type="button" onClick={() => explain("rubric", rubricAsk)} disabled={aiBusy}>对照清单检查</button>
           ) : null}
         </div>
 
-        {rubricItems.length ? (
-          <ul className="ai-rubric">
-            {rubricItems.map(([k, list]) => (
-              <li key={k}><b>{k}</b><span>{list.join("、")}</span></li>
-            ))}
-          </ul>
-        ) : null}
-
-        {q.explanation ? (
-          <details className="ai-seed">
-            <summary>题目解析</summary>
-            <div dangerouslySetInnerHTML={{ __html: richTextHtml(q.explanation, true) }} />
-          </details>
-        ) : null}
         {aiBusy ? <div className="small muted" style={{ marginTop: 10 }}>思考中…</div> : null}
         {aiErr ? (
           <div className="small muted" style={{ marginTop: 10, lineHeight: 1.7 }}>
@@ -387,7 +549,7 @@ function ResultCard({
           <div style={{ marginTop: 10 }}>
             <Markdown>{ai.content}</Markdown>
             {ai.reasoning ? <details className="reasoning"><summary>思考过程</summary><div style={{ whiteSpace: "pre-wrap" }}>{ai.reasoning}</div></details> : null}
-            <FollowUp q={q} onResult={(r) => setAi(r)} onError={(m) => setAiErr(m)} />
+            <FollowUp q={q} attemptId={attemptId} onResult={(r) => setAi(r)} onError={(m) => setAiErr(m)} />
           </div>
         ) : null}
       </div>
@@ -395,7 +557,7 @@ function ResultCard({
   );
 }
 
-function FollowUp({ q, onResult, onError }: { q: AttemptQuestion; onResult: (r: { content: string; reasoning: string }) => void; onError: (m: string) => void }) {
+function FollowUp({ q, attemptId, onResult, onError }: { q: AttemptQuestion; attemptId: number; onResult: (r: { content: string; reasoning: string }) => void; onError: (m: string) => void }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -403,7 +565,7 @@ function FollowUp({ q, onResult, onError }: { q: AttemptQuestion; onResult: (r: 
     if (!text.trim()) return;
     setBusy(true);
     try {
-      const r = await api.aiExplain({ questionId: q.id, mode: "followup", customPrompt: "", followup: text, thinking: false });
+      const r = await api.aiExplain({ questionId: q.id, mode: "followup", customPrompt: "", followup: text, thinking: false, attemptId });
       onResult(r);
       setText("");
     } catch (e) {
@@ -417,7 +579,7 @@ function FollowUp({ q, onResult, onError }: { q: AttemptQuestion; onResult: (r: 
     <div className="hstack" style={{ gap: 6, marginTop: 10 }}>
       <input
         className="input"
-        placeholder="追问：为什么 B 不对？"
+        placeholder="追问"
         value={text}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {

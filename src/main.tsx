@@ -12,6 +12,7 @@ import "./styles/bank.css";
 import "./styles/exam.css";
 import "./styles/import.css";
 import "./styles/organize.css";
+import "./styles/white.css";
 
 void restoreCustomFont();
 

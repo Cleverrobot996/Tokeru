@@ -1,45 +1,60 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { CalendarDays, CheckSquare, ChevronRight, Clock3, Play, Square, Trash2, X } from "lucide-react";
+import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
+import { CalendarDays, CheckSquare, ChevronRight, Clock3, Loader2, Play, Square, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../lib/api";
 import { Button, Chip, Empty } from "../components/ui";
-import { dayTitle, elapsed, fmtDay, fmtTime, modeLabel, scoreText } from "../lib/labels";
+import { dayTitle, elapsed, fmtDay, fmtTime, modeLabel, recentLocalRange, scoreText } from "../lib/labels";
+import { isWrongForMistakes } from "../lib/attemptState";
+import type { AttemptSummary } from "../lib/types";
 
 type Preset = "all" | "7" | "30" | "custom";
+
+const PAGE_SIZE = 50;
 
 export default function RecordsPage() {
   const nav = useNavigate();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["records"], queryFn: () => api.listRecords() });
   const [preset, setPreset] = useState<Preset>("all");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [picked, setPicked] = useState<Set<number>>(new Set());
   const [busy, setBusy] = useState(false);
+  const [selecting, setSelecting] = useState(false);
 
+  // 近 7 天 / 近 30 天按本地日历日生成边界，并直接交给后端筛选；自定义日期原样使用。
   const bounds = useMemo(() => {
     if (preset === "custom") return { from, to };
     if (preset === "all") return { from: "", to: "" };
-    const days = Number(preset);
-    const end = new Date();
-    const start = new Date(end.getTime() - (days - 1) * 86400000);
-    const fmt = (d: Date) => d.toISOString().slice(0, 10);
-    return { from: fmt(start), to: fmt(end) };
+    return recentLocalRange(Number(preset));
   }, [preset, from, to]);
 
-  const rows = useMemo(() => {
-    return (q.data ?? [])
-      .filter((r) => {
-        const d = fmtDay(r.finished_at ?? r.started_at);
-        return (!bounds.from || d >= bounds.from) && (!bounds.to || d <= bounds.to);
-      })
-      .sort((a, b) => (b.finished_at ?? b.started_at).localeCompare(a.finished_at ?? a.started_at));
-  }, [q.data, bounds]);
+  useEffect(() => {
+    setPicked(new Set());
+  }, [bounds.from, bounds.to]);
+
+  const q = useInfiniteQuery({
+    queryKey: ["records", bounds.from, bounds.to],
+    queryFn: ({ pageParam }) =>
+      api.listRecords({
+        from: bounds.from || undefined,
+        to: bounds.to || undefined,
+        limit: PAGE_SIZE,
+        offset: pageParam,
+      }),
+    initialPageParam: 0,
+    getNextPageParam: (last, all) => {
+      const loaded = all.reduce((sum, page) => sum + page.records.length, 0);
+      return loaded < last.total ? loaded : undefined;
+    },
+  });
+
+  const rows: AttemptSummary[] = useMemo(() => q.data?.pages.flatMap((p) => p.records) ?? [], [q.data]);
+  const total = q.data?.pages[0]?.total ?? 0;
 
   const groups = useMemo(() => {
-    const m = new Map<string, typeof rows>();
+    const m = new Map<string, AttemptSummary[]>();
     for (const r of rows) {
       const d = fmtDay(r.finished_at ?? r.started_at);
       const arr = m.get(d) ?? [];
@@ -58,8 +73,26 @@ export default function RecordsPage() {
     });
   }
 
+  async function toggleAll() {
+    if (selecting) return;
+    if (picked.size === total && total > 0) {
+      setPicked(new Set());
+      return;
+    }
+    setSelecting(true);
+    try {
+      // 全选范围是当前筛选条件下的全部记录，而不只是已经加载的这一页。
+      const ids = await api.listRecordIds(bounds.from || undefined, bounds.to || undefined);
+      setPicked(new Set(ids));
+    } catch (e) {
+      toast.error(`读取筛选结果失败：${e}`);
+    } finally {
+      setSelecting(false);
+    }
+  }
+
   async function removeOne(id: number) {
-    if (!window.confirm("删除这条练习记录？题目和错题本不受影响。")) return;
+    if (!window.confirm("删除这条练习记录？题目和复练清单不受影响。")) return;
     await api.deleteAttempt(id);
     toast.success("记录已删除");
     setPicked((p) => { const n = new Set(p); n.delete(id); return n; });
@@ -69,7 +102,7 @@ export default function RecordsPage() {
   async function removePicked() {
     const ids = Array.from(picked);
     if (!ids.length) return;
-    if (!window.confirm(`删除选中的 ${ids.length} 条练习记录？题目和错题本不受影响。`)) return;
+    if (!window.confirm(`删除选中的 ${ids.length} 条练习记录？题目和复练清单不受影响。`)) return;
     setBusy(true);
     try {
       for (const id of ids) await api.deleteAttempt(id);
@@ -88,36 +121,41 @@ export default function RecordsPage() {
     if (!ids.length) return;
     setBusy(true);
     try {
-      const wrong: number[] = [];
+      // 只有已作答且已判为 0 分的题算错题；待评、部分得分和未答不自动收录。
+      // 以练习记录为幂等键：同一条记录重复收录不增加错误次数，不同练习再次做错才累加。
+      const touched = new Set<number>();
       for (const id of ids) {
         const d = await api.getAttempt(id);
-        for (const qq of d.questions) {
-          const full = typeof qq.points === "number" && qq.points > 0 ? qq.points : 1;
-          if (qq.score != null && qq.score < full && qq.answer_raw) wrong.push(qq.id);
-          else if (qq.is_correct === 0) wrong.push(qq.id);
+        const wrong = Array.from(new Set(d.questions.filter(isWrongForMistakes).map((qq) => qq.id)));
+        if (wrong.length) {
+          await api.collectMistakes(wrong, "records", id);
+          for (const qid of wrong) touched.add(qid);
         }
       }
-      if (!wrong.length) {
-        toast.message("选中的记录里没有可收录的错题");
+      if (!touched.size) {
+        toast.message("选中的记录里没有已评零分的错题");
       } else {
-        await api.collectMistakes(Array.from(new Set(wrong)), "records");
-        toast.success(`已写入错题本：${new Set(wrong).size} 题`);
+        toast.success(`已收录错题：${touched.size} 题`);
       }
       setPicked(new Set());
       await qc.invalidateQueries({ queryKey: ["mistakes"] });
     } catch (e) {
-      toast.error(`写入失败：${e}`);
+      toast.error(`收录失败：${e}`);
     } finally {
       setBusy(false);
     }
   }
+
+  const allOn = total > 0 && picked.size === total;
 
   return (
     <main className="page">
       <div className="page-head">
         <div>
           <h1>练习记录</h1>
-          <div className="sub">{rows.length} 次练习 · 按日期归档，可挑出来写进错题本</div>
+          <div className="sub">
+            {total} 次练习{rows.length < total ? ` · 已加载 ${rows.length} 条` : ""}
+          </div>
         </div>
         <div className="acts">
           <Button onClick={() => nav("/bank")}>去选题</Button>
@@ -137,13 +175,17 @@ export default function RecordsPage() {
           </>
         ) : null}
         <div className="spacer" />
-        <Button size="sm" variant="ghost" onClick={() => setPicked(picked.size === rows.length ? new Set() : new Set(rows.map((r) => r.id)))}>
-          {picked.size === rows.length && rows.length > 0 ? <X size={14} /> : <CheckSquare size={14} />}
-          {picked.size === rows.length && rows.length > 0 ? "取消全选" : "全选"}
+        <Button size="sm" variant="ghost" onClick={() => void toggleAll()} disabled={total === 0 || selecting}>
+          {allOn ? <X size={14} /> : <CheckSquare size={14} />}
+          {selecting ? "读取中…" : allOn ? "取消全选" : `全选筛选结果 ${total}`}
         </Button>
       </div>
 
-      {rows.length === 0 ? (
+      {q.isPending ? (
+        <Empty><Loader2 size={18} className="spin" /> 正在读取练习记录…</Empty>
+      ) : q.isError ? (
+        <Empty>练习记录载入失败，请稍后重试。</Empty>
+      ) : rows.length === 0 ? (
         <Empty>
           这段时间还没有练习记录。
           <div style={{ marginTop: 12 }}><Link to="/bank" style={{ color: "var(--accent)" }}>去题库开始一次练习</Link></div>
@@ -177,13 +219,17 @@ export default function RecordsPage() {
                         {done ? null : <Chip tone="warn">进行中</Chip>}
                       </div>
                       <div className="small muted" style={{ marginTop: 3 }}>
-                        {fmtTime(r.finished_at ?? r.started_at)} · 已答 {r.answered_count}/{r.question_count} · 用时 {elapsed(r.started_at, r.finished_at)}
+                        {done
+                          ? `${fmtTime(r.finished_at ?? r.started_at)} · 已答 ${r.answered_count}/${r.question_count} · 用时 ${elapsed(r.started_at, r.finished_at)}`
+                          : `${modeLabel(r.mode)} · 已答 ${r.answered_count}/${r.question_count} · 最近保存 ${fmtTime(r.last_saved_at ?? r.started_at)}`}
                       </div>
                     </div>
-                    <div style={{ textAlign: "right", minWidth: 96, whiteSpace: "nowrap" }}>
-                      <span className="score-big" style={{ fontSize: 24 }}>{scoreText(r.total_score, r.max_score)}</span>
-                      <span className="small muted" style={{ marginLeft: 3 }}>分</span>
-                    </div>
+                    {done ? (
+                      <div style={{ textAlign: "right", minWidth: 96, whiteSpace: "nowrap" }}>
+                        <span className="score-big" style={{ fontSize: 24 }}>{scoreText(r.total_score, r.max_score)}</span>
+                        <span className="small muted" style={{ marginLeft: 3 }}>分</span>
+                      </div>
+                    ) : null}
                     {done ? (
                       <Button size="sm" onClick={() => nav(`/attempts/${r.id}`)}>看结果 <ChevronRight size={14} /></Button>
                     ) : (
@@ -198,13 +244,22 @@ export default function RecordsPage() {
         ))
       )}
 
+      {q.hasNextPage ? (
+        <div style={{ display: "flex", justifyContent: "center", marginTop: 18 }}>
+          <Button onClick={() => void q.fetchNextPage()} disabled={q.isFetchingNextPage}>
+            {q.isFetchingNextPage ? <Loader2 size={14} className="spin" /> : <Clock3 size={14} />}
+            {q.isFetchingNextPage ? "加载中…" : `加载更多（已加载 ${rows.length} / ${total}）`}
+          </Button>
+        </div>
+      ) : null}
+
       {picked.size > 0 ? (
         <div className="sticky-actions">
           <Clock3 size={16} className="muted" />
           <span className="small">已选 <b>{picked.size}</b> 条</span>
           <div className="spacer" />
           <Button size="sm" variant="ghost" onClick={() => setPicked(new Set())}>取消</Button>
-          <Button size="sm" onClick={collectWrong} disabled={busy}>把错误题目写入错题本</Button>
+          <Button size="sm" onClick={collectWrong} disabled={busy}>收录错题</Button>
           <Button size="sm" variant="danger" onClick={removePicked} disabled={busy}><Trash2 size={14} /> 删除所选</Button>
         </div>
       ) : null}

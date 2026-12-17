@@ -78,7 +78,7 @@ export const JSON_TEMPLATE = `{
       "answer": {"kind": "choice", "correct": ["B"]},
       "explanation": "答案 B。男士说 the train strike may change my plan，与 B 对应。A、C、D 原文均未提及。",
       "points": 1,
-      "tags": ["听力", "出行", "易"]
+      "tags": ["出行", "场景", "易"]
     },
     {
       "number": 2,
@@ -90,7 +90,7 @@ export const JSON_TEMPLATE = `{
       "answer": {"kind": "text", "accept": ["Saturday", "on Saturday"]},
       "explanation": "女士提议 meet on Saturday instead，因此填 Saturday。",
       "points": 1,
-      "tags": ["听力", "填空", "易"]
+      "tags": ["语法", "时态", "易"]
     },
     {
       "number": 3,
@@ -110,7 +110,7 @@ export const JSON_TEMPLATE = `{
       },
       "explanation": "先给观点，再用一个具体场景支撑；最后回扣观点即可。",
       "points": 15,
-      "tags": ["写作", "学习", "中"]
+      "tags": ["书信", "学习", "中"]
     }
   ]
 }`;
@@ -141,7 +141,7 @@ export function buildPrompt({ material, title, extra, withTemplate = true }: Bui
       title ? `- 试卷标题：${title}` : "- 试卷标题：根据材料自己判断，写一个简洁标题。",
       "- 逐题整理：保留原题的题号、选项、答案与说明；缺少答案时标注为待自评，不要编造。",
       "- 材料里的原文、题目、答案、说明要拆到正确的层：materials、questions、answer、explanation。",
-      "- 自动整理：给 set.tags 写 2–5 个学科/考试/主题标签，给 set.folder 写一个目标文件夹名（不确定写 null），给每题 tags 写 1–5 个题型/知识点/难度标签。标签可以自行判断，但 qtype、answer、options 等题目字段必须严格按规范，不能用标签替代。",
+      "- 自动整理：给 set.tags 写 2–5 个学科/考试/主题标签，给 set.folder 写一个目标文件夹名（不确定写 null），给每题 tags 写 1–5 个知识点/细节/难度标签，不要重复题型；题型只写 qtype。标签可以自行判断，但 qtype、answer、options 等题目字段必须严格按规范，不能用标签替代。",
       "- 图中材料：材料里的 {{fig:...}} 是题图占位符，必须原样保留在对应题干或材料内容里，不要删除、改写或移动。",
     ].join("\n"),
   );

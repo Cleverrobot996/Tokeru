@@ -38,7 +38,7 @@ const groups: { label: string; items: NavItem[] }[] = [
       { to: "/", label: "首页", icon: Home, end: true },
       { to: "/bank", label: "题库", icon: Library },
       { to: "/records", label: "练习记录", icon: Clock3 },
-      { to: "/mistakes", label: "错题本", icon: NotebookPen },
+      { to: "/mistakes", label: "复练清单", icon: NotebookPen },
     ],
   },
   {

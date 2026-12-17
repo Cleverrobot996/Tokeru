@@ -12,9 +12,11 @@ import type {
   BankResult,
   ClassifyItem,
   Folder,
+  ImportedBatch,
   ImportPreview,
   Material,
   Mistake,
+  QTypeInfo,
   Question,
   Section,
   SetDetail,
@@ -23,6 +25,7 @@ import type {
   TagInfo,
   TagSuggestion,
 } from "./types";
+import { MAX_TIMER_MINUTES } from "./timer";
 
 /* The browser preview uses this in-memory/localStorage store so the whole UI
    can be developed without a Rust build. In the desktop app every command
@@ -40,11 +43,14 @@ type MockAnswer = {
   max_score: number;
   graded_by: string;
   comment?: string;
+  updated_at?: string;
+  version?: number;
 };
 
 type MockAttempt = AttemptSummary & {
   question_ids: number[];
   time_limit: number;
+  timer_deadline_ms?: number | null;
 };
 
 type MockState = {
@@ -54,6 +60,7 @@ type MockState = {
   mistakes: Mistake[];
   settings: AppSettings;
   imports: ImportPreview[];
+  importBatches: ImportedBatch[];
   folders: Folder[];
   setFolder: Record<number, number>;
   tagGroups: TagGroup[];
@@ -61,10 +68,11 @@ type MockState = {
   tagAssignments: Record<string, number>;
   nextId: number;
   deletedSets?: number[];
+  mistakeEvents?: Record<string, true>;
 };
 
 /** 演示数据版本：结构变化时自增，旧 localStorage 会被重置成新的演示数据。 */
-const MOCK_VERSION = 6;
+const MOCK_VERSION = 8;
 
 const qtypeMap: Record<string, Question["qtype"]> = {
   choice: "choice_single",
@@ -140,13 +148,11 @@ const defaultSettings: AppSettings = {
 
 const defaultTagGroups: TagGroup[] = [
   { id: 1, name: "学科", color: "violet", position: 0, tag_count: 0 },
-  { id: 2, name: "题型", color: "teal", position: 1, tag_count: 0 },
-  { id: 3, name: "难度", color: "amber", position: 2, tag_count: 0 },
+  { id: 2, name: "难度", color: "amber", position: 1, tag_count: 0 },
 ];
 
 const tagGroupDictionary: Record<string, string[]> = {
   学科: ["英语", "数学", "语文", "物理", "化学", "生物", "政治", "历史", "地理"],
-  题型: ["单项选择", "多项选择", "单选", "多选", "填空", "完形", "完形填空", "阅读", "听力", "听写", "简答", "写作", "作文", "翻译", "改错", "判断", "匹配", "词汇", "语法", "听力音频"],
   难度: ["易", "中", "难"],
 };
 
@@ -173,12 +179,6 @@ function stamp(days: number, hour = 20, minute = 30) {
   return toLocalStamp(d);
 }
 
-function dateOffset(days: number) {
-  const d = new Date(Date.now() + days * 86400000);
-  const p = (n: number) => String(n).padStart(2, "0");
-  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
-}
-
 function demoAnswers(attemptId: number, rows: DemoAnswer[]): MockAnswer[] {
   return rows.map(([question_id, raw, is_correct, score, graded_by]) => ({
     attempt_id: attemptId,
@@ -191,7 +191,7 @@ function demoAnswers(attemptId: number, rows: DemoAnswer[]): MockAnswer[] {
   }));
 }
 
-function demoMistake(id: number, questionId: number, wrongCount: number, dueInDays: number, lastWrongAt: string): Mistake {
+function demoMistake(id: number, questionId: number, wrongCount: number, lastWrongAt: string): Mistake {
   const q = findQuestion(questionId)!;
   return {
     id,
@@ -205,7 +205,8 @@ function demoMistake(id: number, questionId: number, wrongCount: number, dueInDa
     last_correct_at: null,
     status: "learning",
     origin: "wrong",
-    due_at: dateOffset(dueInDays),
+    manual_added: false,
+    due_at: "",
     note: "",
   };
 }
@@ -250,32 +251,32 @@ function demoState(): MockState {
       id: 1, set_id: 1, title: "选择题 · 限时练", mode: "exam", status: "submitted",
       started_at: stamp(2, 9, 5), finished_at: stamp(2, 9, 35),
       total_score: scoreOf(A1), max_score: maxOf(A1), question_count: A1.length,
-      answered_count: 0, question_ids: A1, time_limit: 30,
+      answered_count: 0, pending_count: 0, question_ids: A1, time_limit: 30,
     },
     {
       id: 2, set_id: 1, title: "多选题 · 专项", mode: "custom", status: "submitted",
       started_at: stamp(5, 19, 0), finished_at: stamp(5, 19, 20),
       total_score: scoreOf(A2), max_score: maxOf(A2), question_count: A2.length,
-      answered_count: 0, question_ids: A2, time_limit: 0,
+      answered_count: 0, pending_count: 0, question_ids: A2, time_limit: 0,
     },
     {
       id: 3, set_id: 1, title: "填空与解答 · 精练", mode: "review", status: "submitted",
       started_at: stamp(1, 14, 0), finished_at: stamp(1, 14, 40),
       total_score: scoreOf(A3), max_score: maxOf(A3), question_count: A3.length,
-      answered_count: 0, question_ids: A3, time_limit: 45,
+      answered_count: 0, pending_count: 0, question_ids: A3, time_limit: 45,
     },
     {
       id: 4, set_id: 1, title: "解答题 · 进行中", mode: "custom", status: "in_progress",
       started_at: stamp(0, 8, 30), finished_at: null,
       total_score: 0, max_score: maxOf(A4), question_count: A4.length,
-      answered_count: 0, question_ids: A4, time_limit: 0,
+      answered_count: 0, pending_count: 0, question_ids: A4, time_limit: 0,
     },
   ];
 
   const mistakes: Mistake[] = [
-    demoMistake(501, 3, 2, 0, stamp(2, 9, 35)),
-    demoMistake(502, 10, 1, 0, stamp(5, 19, 20)),
-    demoMistake(503, 12, 3, 1, stamp(1, 14, 40)),
+    demoMistake(501, 3, 2, stamp(2, 9, 35)),
+    demoMistake(502, 10, 1, stamp(5, 19, 20)),
+    demoMistake(503, 12, 3, stamp(1, 14, 40)),
   ];
 
   return {
@@ -283,6 +284,7 @@ function demoState(): MockState {
     attempts, answers, mistakes,
     settings: defaultSettings,
     imports: [],
+    importBatches: [],
     folders: [
       { id: 101, name: "高考数学真题", parent_id: null, sort: 0, set_count: 1, question_count: 0 },
     ],
@@ -398,6 +400,12 @@ function toSummary(a: MockAttempt, state: MockState): AttemptSummary {
     max_score: a.max_score,
     question_count: a.question_ids.length,
     answered_count: state.answers.filter((x) => x.attempt_id === a.id && x.raw.trim()).length,
+    pending_count: state.answers.filter((x) => x.attempt_id === a.id && x.raw.trim() && (x.graded_by === "pending" || x.is_correct == null)).length,
+    last_saved_at: state.answers
+      .filter((x) => x.attempt_id === a.id && x.raw.trim())
+      .map((x) => x.updated_at ?? a.started_at)
+      .sort()
+      .pop() ?? a.started_at,
   };
 }
 
@@ -410,8 +418,7 @@ function attemptAnswers(state: MockState, attemptId: number) {
 function gradeOne(q: Question, raw: string): { correct: boolean | null; score: number; gradedBy: string } {
   const text = raw.trim();
   if (!text) {
-    const subjective = ["short_answer", "writing", "dictation"].includes(q.qtype);
-    return { correct: null, score: 0, gradedBy: subjective ? "pending" : "unanswered" };
+    return { correct: null, score: 0, gradedBy: "unanswered" };
   }
   const answer = q.answer ?? {};
   if (q.qtype === "choice_single" || q.qtype === "choice_multi" || q.qtype === "true_false" || q.qtype === "matching") {
@@ -437,6 +444,31 @@ function recompute(state: MockState, attemptId: number) {
   const ans = state.answers.filter((a) => a.attempt_id === attemptId);
   attempt.max_score = attempt.question_ids.reduce((sum, id) => sum + (findQuestion(id)?.points ?? 0), 0);
   attempt.total_score = ans.reduce((sum, a) => sum + a.score, 0);
+}
+
+function mockBankFilters(state: MockState, f: BankFilters): Question[] {
+  const deleted = state.deletedSets ?? [];
+  let list = questions.filter((q) => !q.archived && !deleted.includes(q.set_id));
+  if (f.set_id) list = list.filter((q) => q.set_id === f.set_id);
+  if (f.set_ids?.length) list = list.filter((q) => f.set_ids!.includes(q.set_id));
+  if (f.section_id) list = list.filter((q) => q.section_id === f.section_id);
+  if (f.qtype) list = list.filter((q) => q.qtype === f.qtype);
+  if (f.qtypes?.length) list = list.filter((q) => f.qtypes!.includes(q.qtype));
+  if (f.ids?.length) list = list.filter((q) => f.ids!.includes(q.id));
+  if (f.tag) list = list.filter((q) => q.tags.includes(f.tag!));
+  if (f.tags?.length) {
+    for (const tag of f.tags) list = list.filter((q) => q.tags.includes(tag));
+  }
+  if (f.q) {
+    const kw = f.q.toLowerCase();
+    list = list.filter((x) => (x.stem + " " + x.label + " " + x.tags.join(" ")).toLowerCase().includes(kw) || x.explanation.toLowerCase().includes(kw));
+  }
+  const dir = f.sort === "added_desc" ? -1 : 1;
+  const sorted = [...list];
+  if (f.sort === "added_asc" || f.sort === "added_desc") sorted.sort((a, b) => (a.id - b.id) * dir);
+  else if (f.sort === "number_desc") sorted.sort((a, b) => b.number - a.number || a.id - b.id);
+  else sorted.sort((a, b) => a.number - b.number || a.id - b.id);
+  return sorted;
 }
 
 function clone<T>(x: T): T {
@@ -687,25 +719,41 @@ export async function mockCommand<T>(name: string, args: Record<string, any> = {
     }
     case "list_bank": {
       const f = (args.filters ?? {}) as BankFilters;
+      const list = mockBankFilters(state, f);
+      const offset = Math.max(0, Number(f.offset) || 0);
+      const limit = Math.max(1, Math.min(2000, Number(f.limit) || 500));
+      return {
+        total: list.length,
+        questions: clone(list.slice(offset, offset + limit)),
+        matched_set_ids: Array.from(new Set(list.map((q) => q.set_id))),
+      } as T;
+    }
+    case "list_bank_ids": {
+      const f = (args.filters ?? {}) as BankFilters;
+      return mockBankFilters(state, f).map((q) => q.id) as T;
+    }
+    case "list_qtypes": {
       const deleted = state.deletedSets ?? [];
-      let list = questions.filter((q) => !q.archived && !deleted.includes(q.set_id));
-      if (f.set_id) list = list.filter((q) => q.set_id === f.set_id);
-      if (f.set_ids?.length) list = list.filter((q) => f.set_ids!.includes(q.set_id));
-      if (f.section_id) list = list.filter((q) => q.section_id === f.section_id);
-      if (f.qtype) list = list.filter((q) => q.qtype === f.qtype);
-      if (f.tag) list = list.filter((q) => q.tags.includes(f.tag!));
-      if (f.tags?.length) list = list.filter((q) => f.tags!.every((tag) => q.tags.includes(tag)));
-      if (f.q) {
-        const q = f.q.toLowerCase();
-        list = list.filter((x) => x.stem.toLowerCase().includes(q) || x.explanation.toLowerCase().includes(q));
+      const counts = new Map<string, number>();
+      for (const q of questions) {
+        if (q.archived || deleted.includes(q.set_id)) continue;
+        counts.set(q.qtype, (counts.get(q.qtype) ?? 0) + 1);
       }
-      list = [...list].sort((a, b) => f.sort === "added_asc" || f.sort === "number_desc" ? b.id - a.id : a.id - b.id);
-      return { total: list.length, questions: clone(list.slice(0, f.limit ?? 500)) } as T;
+      const out: QTypeInfo[] = [...counts.entries()]
+        .map(([qtype, count]) => ({ qtype: qtype as QTypeInfo["qtype"], count }))
+        .sort((a, b) => b.count - a.count || (a.qtype < b.qtype ? -1 : a.qtype > b.qtype ? 1 : 0));
+      return out as T;
+    }
+    case "get_questions": {
+      const ids: number[] = args.questionIds ?? [];
+      return clone(ids.map((id) => findQuestion(id)).filter(Boolean)) as T;
     }
     case "create_attempt": {
       const ids: number[] = args.questionIds?.length ? args.questionIds : (args.setId ? questions.filter((q) => q.set_id === args.setId).map((q) => q.id) : []);
       if (!ids.length) throw new Error("至少选一道题。");
       const title = args.title ?? (args.setId ? setSummary().title : "自选题");
+      const minutes = args.timeLimit ?? (args.mode === "exam" ? (state.settings.default_timer ?? 0) : 0);
+      if (!Number.isFinite(minutes) || minutes < 0 || minutes > MAX_TIMER_MINUTES) throw new Error("倒计时需要在 0 到 1440 分钟之间。");
       const attempt: MockAttempt = {
         id: nextId(state),
         set_id: args.setId ?? null,
@@ -718,9 +766,46 @@ export async function mockCommand<T>(name: string, args: Record<string, any> = {
         max_score: ids.reduce((sum, id) => sum + (findQuestion(id)?.points ?? 0), 0),
         question_count: ids.length,
         answered_count: 0,
+        pending_count: 0,
         question_ids: ids,
-        time_limit: args.timeLimit ?? 0,
+        time_limit: minutes,
+        timer_deadline_ms: null,
       };
+      if (attempt.time_limit > 0) attempt.timer_deadline_ms = Date.now() + attempt.time_limit * 60000;
+      state.attempts.push(attempt);
+      save(state);
+      return attempt.id as T;
+    }
+    case "restart_attempt": {
+      const old = state.attempts.find((a) => a.id === Number(args.attemptId));
+      if (!old) throw new Error("要重新开始的练习不存在。");
+      if (old.status !== "in_progress") throw new Error("要重新开始的练习已经不在进行中。");
+      const setId = Number(args.setId);
+      if (old.set_id !== setId) throw new Error("要清除的草稿不属于当前试卷。");
+      if (old.mode !== "exam") throw new Error("只能重新开始整卷练习的草稿。");
+      const ids = questions.filter((q) => q.set_id === setId).map((q) => q.id);
+      if (!ids.length) throw new Error("至少选一道题。");
+      const minutes = args.timeLimit ?? (state.settings.default_timer ?? 0);
+      if (!Number.isFinite(minutes) || minutes < 0 || minutes > MAX_TIMER_MINUTES) throw new Error("倒计时需要在 0 到 1440 分钟之间。");
+      const attempt: MockAttempt = {
+        id: nextId(state),
+        set_id: setId,
+        title: args.title ?? setSummary().title,
+        mode: "exam",
+        status: "in_progress",
+        started_at: now(),
+        finished_at: null,
+        total_score: 0,
+        max_score: ids.reduce((sum, id) => sum + (findQuestion(id)?.points ?? 0), 0),
+        question_count: ids.length,
+        answered_count: 0,
+        pending_count: 0,
+        question_ids: ids,
+        time_limit: minutes,
+        timer_deadline_ms: minutes > 0 ? Date.now() + minutes * 60000 : null,
+      };
+      state.attempts = state.attempts.filter((a) => a.id !== old.id);
+      state.answers = state.answers.filter((a) => a.attempt_id !== old.id);
       state.attempts.push(attempt);
       save(state);
       return attempt.id as T;
@@ -753,37 +838,57 @@ export async function mockCommand<T>(name: string, args: Record<string, any> = {
         sections: clone(sections.filter((s) => qs.some((q) => q.section_id === s.id))),
         materials: clone(materials.filter((m) => qs.some((q) => q.material_id === m.id))),
         time_limit: attempt.time_limit,
+        timer_deadline_ms: attempt.timer_deadline_ms ?? null,
         set: attempt.set_id ? setSummary() : null,
       };
       return out as T;
     }
+    case "set_attempt_timer": {
+      const attempt = state.attempts.find((a) => a.id === args.attemptId);
+      if (!attempt) throw new Error("记录不存在。");
+      const m = Math.max(0, Number(args.minutes) || 0);
+      attempt.time_limit = m;
+      attempt.timer_deadline_ms = m > 0 ? Date.now() + m * 60000 : null;
+      save(state);
+      return { time_limit: attempt.time_limit, timer_deadline_ms: attempt.timer_deadline_ms } as T;
+    }
     case "save_answer": {
       const attempt = state.attempts.find((a) => a.id === args.attemptId);
       if (!attempt) throw new Error("记录不存在。");
+      if (attempt.status !== "in_progress") throw new Error("这次练习已经交卷，不能再修改答案。");
       const q = findQuestion(args.questionId);
       if (!q) throw new Error("题目不存在。");
+      if (!attempt.question_ids.includes(q.id)) throw new Error("这道题不属于这次练习。");
       const existing = state.answers.find((a) => a.attempt_id === attempt.id && a.question_id === q.id);
-      if (existing) existing.raw = args.raw ?? "";
-      else state.answers.push({ attempt_id: attempt.id, question_id: q.id, raw: args.raw ?? "", is_correct: null, score: 0, max_score: q.points, graded_by: "auto" });
-      recompute(state, attempt.id);
+      if (existing) {
+        if (args.version != null && existing.version != null && Number(args.version) < existing.version) return null as T;
+        existing.raw = args.raw ?? "";
+        existing.updated_at = now();
+        existing.version = Number(args.version ?? (existing.version ?? 0) + 1);
+      } else {
+        state.answers.push({ attempt_id: attempt.id, question_id: q.id, raw: args.raw ?? "", is_correct: null, score: 0, max_score: q.points, graded_by: "auto", updated_at: now(), version: Number(args.version ?? 1) });
+      }
       save(state);
       return null as T;
     }
     case "submit_attempt": {
       const attempt = state.attempts.find((a) => a.id === args.attemptId);
       if (!attempt) throw new Error("记录不存在。");
+      if (attempt.status === "submitted") return attempt.id as T;
       for (const id of attempt.question_ids) {
         const q = findQuestion(id);
         if (!q) continue;
         const a = state.answers.find((x) => x.attempt_id === attempt.id && x.question_id === id);
         const result = gradeOne(q, a?.raw ?? "");
         if (a) {
+          a.raw = a.raw ?? "";
           a.is_correct = result.correct ? 1 : result.correct === false ? 0 : null;
           a.score = result.score;
           a.max_score = q.points;
           a.graded_by = result.gradedBy;
+          a.updated_at = now();
         } else {
-          state.answers.push({ attempt_id: attempt.id, question_id: id, raw: "", is_correct: null, score: 0, max_score: q.points, graded_by: "unanswered" });
+          state.answers.push({ attempt_id: attempt.id, question_id: id, raw: "", is_correct: null, score: 0, max_score: q.points, graded_by: "unanswered", updated_at: now() });
         }
       }
       attempt.status = "submitted";
@@ -798,7 +903,7 @@ export async function mockCommand<T>(name: string, args: Record<string, any> = {
       const a = state.answers.find((x) => x.attempt_id === attempt.id && x.question_id === args.questionId);
       if (a) {
         a.score = Math.max(0, Math.min(a.max_score, Number(args.score) || 0));
-        a.is_correct = a.score >= a.max_score ? 1 : 0;
+        a.is_correct = a.score >= a.max_score ? 1 : a.score > 0 ? -1 : 0;
         a.graded_by = "self";
         a.comment = "";
       }
@@ -807,11 +912,49 @@ export async function mockCommand<T>(name: string, args: Record<string, any> = {
       return null as T;
     }
     case "list_records": {
-      const records = state.attempts
-        .filter((a) => a.status === "submitted")
-        .sort((a, b) => (b.finished_at ?? "").localeCompare(a.finished_at ?? ""))
-        .map((a) => toSummary(a, state));
-      return records as T;
+      const inRange = (a: MockAttempt) => {
+        const d = (a.finished_at ?? a.started_at).slice(0, 10);
+        return (!args.from || d >= args.from) && (!args.to || d <= args.to);
+      };
+      const all = state.attempts
+        .filter((a) => a.status === "submitted" || a.status === "in_progress")
+        .filter(inRange)
+        .sort((a, b) => (b.finished_at ?? b.started_at).localeCompare(a.finished_at ?? a.started_at) || b.id - a.id);
+      const offset = Math.max(0, Number(args.offset) || 0);
+      const limit = Math.max(1, Math.min(500, Number(args.limit) || 100));
+      return { total: all.length, records: all.slice(offset, offset + limit).map((a) => toSummary(a, state)) } as T;
+    }
+    case "get_home_overview": {
+      const bySaved = (a: AttemptSummary, b: AttemptSummary) => (b.last_saved_at ?? b.started_at).localeCompare(a.last_saved_at ?? a.started_at) || b.id - a.id;
+      const byFinished = (a: AttemptSummary, b: AttemptSummary) => (b.finished_at ?? b.started_at).localeCompare(a.finished_at ?? a.started_at) || b.id - a.id;
+      const summaries = state.attempts.map((a) => toSummary(a, state));
+      const drafts = summaries.filter((a) => a.status === "in_progress").sort(bySaved);
+      const pending = summaries.filter((a) => a.status === "submitted" && a.pending_count > 0).sort(byFinished);
+      const done = summaries.filter((a) => a.status === "submitted" && a.pending_count === 0).sort(byFinished);
+      return {
+        in_progress_count: drafts.length,
+        pending_attempt_count: pending.length,
+        pending_question_count: pending.reduce((sum, a) => sum + a.pending_count, 0),
+        drafts: clone(drafts.slice(0, 20)),
+        pending_attempts: clone(pending.slice(0, 20)),
+        recent_done: clone(done.slice(0, 6)),
+      } as T;
+    }
+    case "list_drafts": {
+      const setId = args.setId == null ? null : Number(args.setId);
+      const mode = args.mode == null || args.mode === "" ? null : String(args.mode);
+      const drafts = state.attempts
+        .filter((a) => a.status === "in_progress" && (setId == null || a.set_id === setId) && (mode == null || a.mode === mode))
+        .map((a) => toSummary(a, state))
+        .sort((a, b) => (b.last_saved_at ?? b.started_at).localeCompare(a.last_saved_at ?? a.started_at) || b.id - a.id);
+      return clone(drafts) as T;
+    }
+    case "list_record_ids": {
+      const inRange = (a: MockAttempt) => {
+        const d = (a.finished_at ?? a.started_at).slice(0, 10);
+        return (!args.from || d >= args.from) && (!args.to || d <= args.to);
+      };
+      return state.attempts.filter((a) => a.status === "submitted" || a.status === "in_progress").filter(inRange).map((a) => a.id) as T;
     }
     case "delete_attempt": {
       const idx = state.attempts.findIndex((a) => a.id === args.attemptId);
@@ -825,26 +968,43 @@ export async function mockCommand<T>(name: string, args: Record<string, any> = {
     }
     case "collect_mistakes": {
       const ids: number[] = args.questionIds ?? [];
+      const attemptId = args.attemptId == null ? null : Number(args.attemptId);
+      state.mistakeEvents = state.mistakeEvents ?? {};
       for (const id of ids) {
         const q = findQuestion(id);
         if (!q) continue;
-        if (state.mistakes.some((m) => m.question_id === id)) continue;
-        const due = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
-        state.mistakes.push({
-          id: nextId(state),
-          question_id: id,
-          question: clone(q),
-          set_title: setSummary().title,
-          section_title: sections.find((s) => s.id === q.section_id)?.title ?? "",
-          wrong_count: 1,
-          correct_streak: 0,
-          last_wrong_at: now(),
-          last_correct_at: null,
-          status: "learning",
-          origin: args.origin ?? "manual",
-          due_at: due,
-          note: "",
-        });
+        const existing = state.mistakes.find((m) => m.question_id === id);
+        if (attemptId != null) {
+          const key = attemptId + ":" + id;
+          if (state.mistakeEvents[key]) continue;
+          state.mistakeEvents[key] = true;
+          if (existing) {
+            existing.wrong_count += 1;
+            existing.correct_streak = 0;
+            existing.status = "learning";
+            existing.last_wrong_at = now();
+            existing.due_at = "";
+            existing.origin = args.origin ?? "records";
+          } else {
+            state.mistakes.push({
+              id: nextId(state), question_id: id, question: clone(q), set_title: setSummary().title,
+              section_title: sections.find((s) => s.id === q.section_id)?.title ?? "",
+              wrong_count: 1, correct_streak: 0, last_wrong_at: now(), last_correct_at: null,
+              status: "learning", origin: args.origin ?? "records", due_at: "", note: "", manual_added: false,
+            });
+          }
+        } else if (existing) {
+          existing.manual_added = true;
+          existing.due_at = "";
+          if (existing.status === "mastered") { existing.status = "learning"; existing.correct_streak = 0; }
+        } else {
+          state.mistakes.push({
+            id: nextId(state), question_id: id, question: clone(q), set_title: setSummary().title,
+            section_title: sections.find((s) => s.id === q.section_id)?.title ?? "",
+            wrong_count: 0, correct_streak: 0, last_wrong_at: null, last_correct_at: null,
+            status: "learning", origin: args.origin ?? "manual", due_at: "", note: "", manual_added: true,
+          });
+        }
       }
       save(state);
       return null as T;
@@ -853,7 +1013,8 @@ export async function mockCommand<T>(name: string, args: Record<string, any> = {
       const m = state.mistakes.find((x) => x.id === args.mistakeId);
       if (m) {
         m.status = args.status;
-        if (args.status === "mastered") m.correct_streak = Math.max(m.correct_streak, 2);
+        m.correct_streak = args.status === "mastered" ? 2 : 0;
+        if (args.status === "mastered") m.last_correct_at = now();
       }
       save(state);
       return null as T;
@@ -990,19 +1151,20 @@ export async function mockCommand<T>(name: string, args: Record<string, any> = {
       const items = list.map((q) => {
         const extra = remain > 0 ? 1 : 0;
         if (remain > 0) remain -= 1;
-        return { number: q.number, points: base + extra, reason: "浏览器预览模式：平均分配" };
+        return { question_id: q.id, number: q.number, points: base + extra, reason: "浏览器预览模式：平均分配" };
       });
       return { total, allocated: items.reduce((sum, x) => sum + x.points, 0), items, model: "mock", note: "" } as T;
     }
     case "apply_score_plan": {
-      const items: { number: number; points: number }[] = args.items ?? [];
+      const items: { question_id?: number | null; number: number; points: number }[] = args.items ?? [];
       for (const item of items) {
-        const q = questions.find((x) => x.number === item.number);
+        const q = item.question_id != null ? questions.find((x) => x.id === item.question_id) : questions.find((x) => x.number === item.number);
         if (q) q.points = Math.max(0, Number(item.points) || 0);
       }
-      for (const attempt of state.attempts) {
+      for (const attempt of state.attempts.filter((a) => a.status === "in_progress")) {
         for (const a of state.answers.filter((x) => x.attempt_id === attempt.id)) {
           a.max_score = findQuestion(a.question_id)?.points ?? a.max_score;
+          a.score = Math.min(a.score, a.max_score);
         }
         recompute(state, attempt.id);
       }
@@ -1030,7 +1192,7 @@ export async function mockCommand<T>(name: string, args: Record<string, any> = {
       }
       recompute(state, attempt.id);
       save(state);
-      return { attempt_id: attempt.id, graded: items.length, total_score: attempt.total_score, max_score: attempt.max_score, model: "mock", items, missing: [] } as T;
+      return { attempt_id: attempt.id, graded: items.length, total_score: attempt.total_score, max_score: attempt.max_score, model: "mock", items, missing: [], skipped: [] } as T;
     }
     case "ai_classify": {
       return [] as T;
@@ -1038,7 +1200,25 @@ export async function mockCommand<T>(name: string, args: Record<string, any> = {
     case "update_question": {
       const q = findQuestion(args.questionId);
       if (!q) throw new Error("题目不存在。");
-      if (args.qtype) q.qtype = args.qtype;
+      if (args.answer != null) q.answer = args.answer;
+      if (args.options != null) q.options = args.options;
+      if (args.qtype && args.qtype !== q.qtype) {
+        if (args.answer == null) {
+          const ref = String((q.answer as any)?.reference ?? "").trim();
+          if (args.qtype === "fill_blank" || args.qtype === "cloze") {
+            const accept = (q.answer as any)?.accept ?? (ref ? [ref] : []);
+            if (!accept.length) throw new Error("原题没有参考答案，无法改为填空；请先编辑答案。");
+            q.answer = { kind: "text", accept };
+          } else if (["short_answer", "writing", "dictation"].includes(args.qtype)) {
+            const reference = ref || String((q.answer as any)?.accept?.[0] ?? "");
+            if (!reference) throw new Error("改为简答题需要参考答案；请先编辑答案。");
+            q.answer = { kind: "reference", reference };
+          } else if (q.qtype === "short_answer" && ["choice_single", "choice_multi", "matching", "true_false"].includes(args.qtype) && !ref) {
+            throw new Error("原题没有可用于转换的答案，请先编辑答案。");
+          }
+        }
+        q.qtype = args.qtype;
+      }
       if (args.tags) q.tags = args.tags;
       if (args.stem != null) q.stem = args.stem;
       save(state);
@@ -1049,20 +1229,42 @@ export async function mockCommand<T>(name: string, args: Record<string, any> = {
       if (!text.trim()) throw new Error("没有可导入的内容。");
       return parseImportSource(text) as T;
     }
-    case "confirm_import":
-    case "undo_import":
-    case "restore_backup":
+    case "confirm_import": {
+      const preview = parseImportSource(String(args.text ?? "")) as ImportPreview;
+      const title = String(args.title ?? "").trim() || preview.title;
+      const batchId = nextId(state);
+      state.importBatches = [...(state.importBatches ?? []), { batch_id: batchId, set_id: 1, title }];
+      save(state);
+      return batchId as T;
+    }
+    case "get_import_batch": {
+      const batch = (state.importBatches ?? []).find((b) => b.batch_id === Number(args.batchId));
+      if (!batch) throw new Error("导入批次不存在。");
+      return clone(batch) as T;
+    }
+    case "undo_import": {
+      state.importBatches = (state.importBatches ?? []).filter((b) => b.batch_id !== Number(args.batchId));
+      save(state);
+      return null as T;
+    }
     case "assign_folder":
     case "rename_folder":
     case "delete_folder": {
       save(state);
       return null as T;
     }
+    case "restore_backup": {
+      save(state);
+      return { missing_media: [], restored_media: 0 } as T;
+    }
     case "backup_now": {
-      return "mock-backup" as T;
+      return ("mock-backup-" + Date.now()) as T;
+    }
+    case "backup_dir": {
+      return "（浏览器预览模式不写磁盘）" as T;
     }
     case "list_backups": {
-      return ["mock-backup.db"] as T;
+      return ["mock-backup"] as T;
     }
     case "list_folders": {
       return clone(state.folders) as T;

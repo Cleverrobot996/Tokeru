@@ -309,6 +309,9 @@ pub struct BankParams {
     /// 返回上限，1..2000，默认 100。
     #[serde(default)]
     pub limit: Option<i64>,
+    /// 分页偏移量，从 0 开始。
+    #[serde(default)]
+    pub offset: Option<i64>,
 }
 
 impl BankParams {
@@ -317,6 +320,7 @@ impl BankParams {
             set_id: self.set_id,
             section_id: self.section_id,
             qtype: self.qtype,
+            qtypes: None,
             tag: self.tag,
             q: self.q,
             sort: Some("position".into()),
@@ -325,6 +329,9 @@ impl BankParams {
             set_ids: None,
             tags: self.tags,
             limit: Some(self.limit.unwrap_or(100).clamp(1, 2000)),
+            offset: Some(self.offset.unwrap_or(0).max(0)),
+            unfiled: None,
+            ids: None,
         }
     }
 }
@@ -343,6 +350,12 @@ pub struct ListRecordsParams {
     /// 结束日期 YYYY-MM-DD（含）。
     #[serde(default)]
     pub to: Option<String>,
+    /// 每页条数，1..500，默认 100。
+    #[serde(default)]
+    pub limit: Option<i64>,
+    /// 分页偏移量，从 0 开始。
+    #[serde(default)]
+    pub offset: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -378,7 +391,7 @@ pub struct UndoParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct UpdateQuestionParams {
     pub question_id: i64,
-    /// 新题型；省略则不改。
+    /// 新题型；省略则不改。改题型时会同步迁移答案结构，有歧义时拒绝并提示先编辑答案。
     #[serde(default)]
     pub qtype: Option<String>,
     /// 新标签列表；省略则不改。
@@ -387,6 +400,12 @@ pub struct UpdateQuestionParams {
     /// 新题干（可含 HTML / data URL 题图）；省略则不改。
     #[serde(default)]
     pub stem: Option<String>,
+    /// 新答案对象（按题型的结构）；省略且改题型时由后端自动迁移。
+    #[serde(default)]
+    pub answer: Option<Value>,
+    /// 新选项数组；省略则不变。
+    #[serde(default)]
+    pub options: Option<Vec<OptionItem>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -484,6 +503,12 @@ pub struct EditParams {
     pub qtype: Option<String>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
+    /// update_question 可选：新的答案对象。
+    #[serde(default)]
+    pub answer: Option<Value>,
+    /// update_question 可选：新的选项数组。
+    #[serde(default)]
+    pub options: Option<Vec<OptionItem>>,
     /// delete_set 必须显式传 true。
     #[serde(default)]
     pub confirm: Option<bool>,
@@ -581,10 +606,10 @@ impl TokeruMcp {
         Ok(Json(stats))
     }
 
-    #[tool(name = "list_records", description = "列出已交卷的练习记录，可按日期范围过滤。", annotations(read_only_hint = true, idempotent_hint = true))]
+    #[tool(name = "list_records", description = "列出练习记录（含进行中），可按日期范围过滤并分页，返回真实总数 total 与当前页 records。", annotations(read_only_hint = true, idempotent_hint = true))]
     async fn list_records(&self, Parameters(p): Parameters<ListRecordsParams>) -> Result<Json<Value>, McpError> {
-        let records = self.with_conn(|c| repo::list_records(c, p.from, p.to))?;
-        ok(records)
+        let (records, total) = self.with_conn(|c| repo::list_records(c, p.from, p.to, p.limit, p.offset))?;
+        ok(RecordPage { total, records })
     }
 
     #[tool(name = "get_attempt", description = "读取一次练习的作答、得分、AI 评语和关联题目。", annotations(read_only_hint = true, idempotent_hint = true))]
@@ -624,10 +649,10 @@ impl TokeruMcp {
         ok(json!({ "set_id": set_id, "batch_id": batch_id }))
     }
 
-    #[tool(name = "undo_import", description = "撤销一次导入：删除该批次创建的整份试卷及其练习记录。", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false))]
+    #[tool(name = "undo_import", description = "撤销一次导入：删除该批次创建的整份试卷与题库题目；已产生的练习记录会保留为快照存档，不会丢题或丢分。", annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false))]
     async fn undo_import(&self, Parameters(p): Parameters<UndoParams>) -> Result<Json<Value>, McpError> {
         self.write_guard()?;
-        self.with_conn(|c| commands::import_undo_db(c, p.batch_id))?;
+        self.with_conn_mut(|c| commands::import_undo_db(c, p.batch_id))?;
         ok(json!({ "batch_id": p.batch_id, "deleted": true }))
     }
 
@@ -740,12 +765,16 @@ impl TokeruMcp {
                         q: None,
                         section_id: None,
                         qtype: None,
+                        qtypes: None,
                         tag: None,
                         tags: None,
                         set_ids: None,
                         sort: Some("position".into()),
                         archived: Some("active".into()),
                         limit: Some(limit),
+                        offset: None,
+                        unfiled: None,
+                        ids: None,
                     };
                     Some(self.with_conn(|c| repo::list_bank(c, &filters))?)
                 } else {
@@ -769,6 +798,7 @@ impl TokeruMcp {
                     set_id: p.set_id,
                     section_id: p.section_id,
                     qtype: p.qtype.clone(),
+                    qtypes: None,
                     tag: p.tag.clone(),
                     q: p.q.clone(),
                     sort: Some("position".into()),
@@ -777,6 +807,9 @@ impl TokeruMcp {
                     set_ids: None,
                     tags: p.tags.clone(),
                     limit: Some(clamp_limit(p.limit, 100, 2000)),
+                    offset: None,
+                    unfiled: None,
+                    ids: None,
                 };
                 ok(self.with_conn(|c| repo::list_bank(c, &filters))?)
             }
@@ -835,26 +868,9 @@ impl TokeruMcp {
         match action.as_str() {
             "update_question" => {
                 let qid = p.question_id.ok_or_else(|| err("update_question 需要 question_id。"))?;
-                if p.qtype.is_none() && p.tags.is_none() && p.stem.is_none() {
-                    return Err(err("update_question 没有要修改的字段。"));
-                }
+                let tags = p.tags.as_ref().map(|t| clean_tags(t));
                 let result = self.with_conn_mut(move |c| {
-                    let exists: i64 = c.query_row("SELECT COUNT(*) FROM questions WHERE id=?", rusqlite::params![qid], |r| r.get(0)).map_err(|e| e.to_string())?;
-                    if exists == 0 { return Err("题目不存在。".into()); }
-                    if let Some(qtype) = p.qtype.as_deref() {
-                        let qtype = qtype.trim();
-                        if qtype.is_empty() { return Err("题型不能为空。".into()); }
-                        c.execute("UPDATE questions SET qtype=? WHERE id=?", rusqlite::params![qtype, qid]).map_err(|e| e.to_string())?;
-                    }
-                    if let Some(tags) = p.tags.as_ref() {
-                        let tags = clean_tags(tags);
-                        c.execute("UPDATE questions SET tags_json=? WHERE id=?", rusqlite::params![serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into()), qid]).map_err(|e| e.to_string())?;
-                    }
-                    if let Some(stem) = p.stem.as_deref() {
-                        if stem.trim().is_empty() { return Err("题干不能为空。".into()); }
-                        if stem.len() > 8 * 1024 * 1024 { return Err("题干超过 8 MB。".into()); }
-                        c.execute("UPDATE questions SET stem=? WHERE id=?", rusqlite::params![stem, qid]).map_err(|e| e.to_string())?;
-                    }
+                    commands::update_question_fields(c, qid, p.qtype.clone(), tags, p.stem.clone(), p.answer.clone(), p.options.clone())?;
                     Ok(json!({ "updated": true, "questionId": qid }))
                 })?;
                 ok(result)
@@ -885,11 +901,7 @@ impl TokeruMcp {
                 let set_id = p.set_id.ok_or_else(|| err("delete_set 需要 set_id。"))?;
                 let result = self.with_conn_mut(move |c| {
                     let tx = c.transaction().map_err(|e| e.to_string())?;
-                    tx.execute("DELETE FROM answers WHERE attempt_id IN (SELECT id FROM attempts WHERE set_id=?)", rusqlite::params![set_id]).map_err(|e| e.to_string())?;
-                    tx.execute("DELETE FROM attempts WHERE set_id=?", rusqlite::params![set_id]).map_err(|e| e.to_string())?;
-                    tx.execute("DELETE FROM import_batches WHERE set_id=?", rusqlite::params![set_id]).map_err(|e| e.to_string())?;
-                    let removed = tx.execute("DELETE FROM sets WHERE id=?", rusqlite::params![set_id]).map_err(|e| e.to_string())?;
-                    if removed == 0 { return Err("试卷不存在，可能已经被删除。".into()); }
+                    commands::delete_set_in_tx(&tx, set_id)?;
                     tx.commit().map_err(|e| e.to_string())?;
                     Ok(json!({ "deleted": true, "setId": set_id }))
                 })?;
@@ -899,24 +911,11 @@ impl TokeruMcp {
         }
     }
 
-    #[tool(name = "update_question", description = "修改一道题的题型、标签或题干 HTML。只传需要改的字段。", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true))]
+    #[tool(name = "update_question", description = "修改一道题的题型、标签、题干、答案或选项。只传需要改的字段；改题型时同步迁移答案结构，有歧义时会报错提示先补答案。", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true))]
     async fn update_question(&self, Parameters(p): Parameters<UpdateQuestionParams>) -> Result<Json<Value>, McpError> {
         self.write_guard()?;
-        self.with_conn(|c| {
-            if let Some(qtype) = p.qtype.filter(|s| !s.trim().is_empty()) {
-                c.execute("UPDATE questions SET qtype=? WHERE id=?", rusqlite::params![qtype, p.question_id]).map_err(|e| e.to_string())?;
-            }
-            if let Some(tags) = p.tags {
-                c.execute("UPDATE questions SET tags_json=? WHERE id=?", rusqlite::params![serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into()), p.question_id]).map_err(|e| e.to_string())?;
-            }
-            if let Some(stem) = p.stem {
-                if stem.len() > 8 * 1024 * 1024 {
-                    return Err("题图太大：单题题干请控制在 8 MB 以内。".into());
-                }
-                c.execute("UPDATE questions SET stem=? WHERE id=?", rusqlite::params![stem, p.question_id]).map_err(|e| e.to_string())?;
-            }
-            Ok(())
-        })?;
+        let tags = p.tags.as_ref().map(|t| clean_tags(t));
+        self.with_conn_mut(|c| commands::update_question_fields(c, p.question_id, p.qtype.clone(), tags, p.stem.clone(), p.answer.clone(), p.options.clone()))?;
         ok(json!({ "question_id": p.question_id, "updated": true }))
     }
 

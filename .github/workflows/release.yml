@@ -37,10 +37,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Tokeru ${{ github.ref_name }}"
-          releaseBody: |
-            Windows 安装包。未签名，SmartScreen 可能提示「未知发布者」。
-
-            安装到 `%LOCALAPPDATA%\Tokeru\app-版本号`；现有题库与练习记录不受影响。
+          releaseBody: "修复了大量已知bug"
           releaseDraft: false
           prerelease: false
           args: --bundles nsis

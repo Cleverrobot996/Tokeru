@@ -14,6 +14,7 @@ const ACCENTS: { value: Accent; label: string; color: string }[] = [
 
 const MODES: { value: ThemeMode; label: string }[] = [
   { value: "light", label: "浅色" },
+  { value: "white", label: "纯白" },
   { value: "dark", label: "深色" },
   { value: "system", label: "跟随系统" },
 ];
@@ -51,7 +52,7 @@ export function ThemeMenu({ compact = false, className }: { compact?: boolean; c
 
   const iconSize = compact ? 16 : 18;
   const themeIcon =
-    theme === "dark" ? <Moon size={iconSize} /> : theme === "light" ? <Sun size={iconSize} /> : <Palette size={iconSize} />;
+    theme === "dark" ? <Moon size={iconSize} /> : theme === "system" ? <Palette size={iconSize} /> : <Sun size={iconSize} />;
 
   return (
     <div ref={anchorRef} className={className ? "top-anchor " + className : "top-anchor"}>
@@ -78,13 +79,7 @@ export function ThemeMenu({ compact = false, className }: { compact?: boolean; c
               aria-checked={theme === m.value}
               onClick={() => setTheme(m.value)}
             >
-              {m.value === "light" ? (
-                <Sun size={15} />
-              ) : m.value === "dark" ? (
-                <Moon size={15} />
-              ) : (
-                <Palette size={15} />
-              )}
+              {m.value === "dark" ? <Moon size={15} /> : m.value === "system" ? <Palette size={15} /> : <Sun size={15} />}
               {m.label}
               {theme === m.value ? <Check size={14} className="pop-check" /> : null}
             </button>
