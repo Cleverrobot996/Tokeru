@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   BookOpen,
   Check,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Folder,
@@ -28,7 +27,12 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../lib/api";
+import { describeAttempt, useNowMs } from "../lib/attemptView";
+import { lastAttemptQuestionNumber } from "../lib/attemptPosition";
 import { fmtTime, qtypeLabel } from "../lib/labels";
+import { syncAttemptQueries } from "../lib/querySync";
+import { getSessionState, questionsFromCatalog, sessionActions, useSessionState } from "../lib/session";
+import { isValidCustomMinutes, parseCustomMinutes } from "../lib/timer";
 import type { AttemptSummary, Folder as FolderItem, Material, Question, SetSummary, TagGroup } from "../lib/types";
 import { PaperDoc, PaperQuestion, shortNo, shortSection, type PaperGroup } from "../components/PaperView";
 import StartPracticeDialog from "../components/StartPracticeDialog";
@@ -51,6 +55,8 @@ type BankView = {
   selSets: number[];
   folderSel: FolderSel;
   density: Density;
+  /** 选题篮的题目排序方式，跨路由保留。 */
+  basketOrder: "set" | "picked";
 };
 
 type DetailBundle = {
@@ -73,7 +79,7 @@ const SORTS: SortKey[] = ["number_asc", "number_desc", "added_asc", "added_desc"
 const DENSITIES: Density[] = ["brief", "detail"];
 
 function defaultBankView(): BankView {
-  return { query: "", display: "both", sort: "number_asc", selTags: [], selQtypes: [], selSets: [], folderSel: "all", density: "brief" };
+  return { query: "", display: "both", sort: "number_asc", selTags: [], selQtypes: [], selSets: [], folderSel: "all", density: "brief", basketOrder: "set" };
 }
 
 /** 返回题库时恢复筛选/显示状态；字段逐项校验，损坏或缺失时回退默认值。 */
@@ -97,6 +103,7 @@ function loadBankView(): BankView {
       selSets: numbers(v.selSets),
       folderSel: typeof folder === "number" && Number.isFinite(folder) ? folder : folder === "unfiled" ? "unfiled" : "all",
       density: DENSITIES.includes(v.density as Density) ? (v.density as Density) : fallback.density,
+      basketOrder: v.basketOrder === "picked" || v.basketOrder === "set" ? v.basketOrder : fallback.basketOrder,
     };
   } catch {
     return fallback;
@@ -120,12 +127,40 @@ function clipStem(text: string, max = 160) {
   return clean.length > max ? clean.slice(0, max) + "…" : clean;
 }
 
+type BankValidation = { valid: Question[]; missingIds: number[] };
+let bankValidationInFlight: { key: string; promise: Promise<BankValidation> } | null = null;
+
+/** 校验已选题目是否仍存在；同一批 ID 的并发请求合并为一次，避免重复读取。 */
+function validateBankSelection(ids: number[]): Promise<BankValidation> {
+  const key = ids.join(",");
+  if (bankValidationInFlight && bankValidationInFlight.key === key) return bankValidationInFlight.promise;
+  const entry: { key: string; promise: Promise<BankValidation> } = {
+    key,
+    promise: Promise.resolve({ valid: [], missingIds: [] }),
+  };
+  entry.promise = api
+    .getQuestions(ids)
+    .then((list) => {
+      const valid = list.filter((q) => ids.includes(q.id));
+      const validSet = new Set(valid.map((q) => q.id));
+      return { valid, missingIds: ids.filter((id) => !validSet.has(id)) };
+    })
+    .finally(() => {
+      if (bankValidationInFlight === entry) bankValidationInFlight = null;
+    });
+  bankValidationInFlight = entry;
+  return entry.promise;
+}
+
 export default function BankPage() {
   const nav = useNavigate();
+  const location = useLocation();
+  const here = location.pathname + location.search;
   const qc = useQueryClient();
   const pageRef = useRef<HTMLDivElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const basketRef = useRef<HTMLElement | null>(null);
   const cancelRenameRef = useRef(false);
   const renameBusyRef = useRef(false);
 
@@ -139,7 +174,11 @@ export default function BankPage() {
   const [selSets, setSelSets] = useState<number[]>(initialView.selSets);
   const [folderSel, setFolderSel] = useState<FolderSel>(initialView.folderSel);
   const [density, setDensity] = useState<Density>(initialView.density);
-  const [selected, setSelected] = useState<Set<number>>(() => new Set());
+  const session = useSessionState();
+  const selectedIds = session.bankSelected;
+  const bankCatalog = session.bankCatalog;
+  const selected = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedCount = selectedIds.length;
   const [basketOpen, setBasketOpen] = useState(() => {
     try {
       return localStorage.getItem(BASKET_KEY) !== "0";
@@ -161,6 +200,15 @@ export default function BankPage() {
   const [selectingAll, setSelectingAll] = useState(false);
   const [selectedAllKey, setSelectedAllKey] = useState<string | null>(null);
   const [practiceTarget, setPracticeTarget] = useState<{ setId: number; restart: boolean } | null>(null);
+  const [basketOrder, setBasketOrder] = useState<"set" | "picked">(initialView.basketOrder);
+  const [timerChoice, setTimerChoice] = useState("unlimited");
+  const [customMinutes, setCustomMinutes] = useState("30");
+  const [createError, setCreateError] = useState("");
+  const [validating, setValidating] = useState(() => getSessionState().bankSelected.length > 0);
+  const [validateError, setValidateError] = useState("");
+  const [missingNotice, setMissingNotice] = useState<{ labels: string[]; kept: number } | null>(null);
+  const validationRef = useRef(false);
+  const seenDetailRef = useRef(new WeakSet<object>());
   const PAGE_SIZE = 200;
 
   const setsQ = useQuery({ queryKey: ["sets"], queryFn: api.listSets });
@@ -169,6 +217,8 @@ export default function BankPage() {
   const qtypesQ = useQuery({ queryKey: ["qtypes"], queryFn: api.listQtypes });
   const draftsQ = useQuery({ queryKey: ["records", "drafts", "exam"], queryFn: () => api.listDrafts({ mode: "exam" }) });
   const foldersQ = useQuery({ queryKey: ["folders"], queryFn: api.listFolders });
+  const settingsQ = useQuery({ queryKey: ["settings"], queryFn: api.getSettings });
+  const now = useNowMs(10_000);
 
   // 搜索关键词、标签、试卷、文件夹、排序全部交给后端，在完整筛选结果上分页并返回真实总数。
   const serverFilters = useMemo(
@@ -243,10 +293,9 @@ export default function BankPage() {
     [bankQ.data],
   );
 
-  // 选题可能来自已经翻走的分页或全选筛选结果：保留一份见过题目的目录，保证跨页选择不丢详情与分值。
-  const catalogRef = useRef(new Map<number, Question>());
+  // 读到的题目写入会话目录：选题可能来自已翻走的分页或全选结果，跨路由回来仍能显示题号、分值与所属试卷。
   useEffect(() => {
-    for (const q of questions) catalogRef.current.set(q.id, q);
+    if (questions.length) sessionActions.rememberQuestions(questions);
   }, [questions]);
 
   const loading = setsQ.isPending || bankQ.isPending;
@@ -441,6 +490,18 @@ export default function BankPage() {
     })),
   });
 
+  // 详细模式展开原卷时，把整卷题目也记入会话目录，便于跨筛选保留选择。
+  useEffect(() => {
+    const fresh: Question[] = [];
+    for (const q of detailQueries) {
+      if (q.data && !seenDetailRef.current.has(q.data)) {
+        seenDetailRef.current.add(q.data);
+        fresh.push(...q.data.questions);
+      }
+    }
+    if (fresh.length) sessionActions.rememberQuestions(fresh);
+  });
+
   const detailBundles = useMemo<DetailBundle[]>(() => {
     return detailSets.map((s, index) => {
       const query = detailQueries[index];
@@ -515,19 +576,101 @@ export default function BankPage() {
     });
   }, [detailSets, detailQueries, visibleQuestions, selected, paperCmp]);
 
-  const selectedQuestions = useMemo(() => {
-    const list: Question[] = [];
-    for (const id of selected) {
-      const q = catalogRef.current.get(id) ?? questionMap.get(id);
-      if (q) list.push(q);
-    }
-    return list;
-  }, [selected, questionMap]);
+  const selectedQuestions = useMemo(
+    () => questionsFromCatalog(bankCatalog, selectedIds),
+    [bankCatalog, selectedIds],
+  );
 
   const selectedPoints = useMemo(
     () => selectedQuestions.reduce((sum, q) => sum + q.points, 0),
     [selectedQuestions],
   );
+
+  /** 挂载时校验一次已选题目是否仍存在；失效项立即从会话选题中剔除，并列出原题号供核对。 */
+  const validateSelection = useCallback(async () => {
+    if (validationRef.current) return;
+    const ids = getSessionState().bankSelected.slice();
+    if (ids.length === 0) {
+      setValidating(false);
+      setValidateError("");
+      return;
+    }
+    validationRef.current = true;
+    setValidating(true);
+    setValidateError("");
+    try {
+      const { valid, missingIds } = await validateBankSelection(ids);
+      sessionActions.rememberQuestions(valid);
+      const current = getSessionState();
+      const requested = new Set(ids);
+      const validSet = new Set(valid.map((q) => q.id));
+      // 校验期间用户新加的题不在本次请求里，保留它们，只剔除本次确认缺失的旧选择。
+      const extra = current.bankSelected.filter((id) => !requested.has(id));
+      const missingNow = missingIds.filter((id) => current.bankSelected.includes(id));
+      const labels = missingNow.map((id) => {
+        const q = current.bankCatalog[id];
+        return q ? "第 " + shortNo(q) + " 题（ID " + id + "）" : "ID " + id;
+      });
+      sessionActions.pruneBank([...validSet, ...extra]);
+      if (missingNow.length > 0) {
+        setMissingNotice({ labels, kept: getSessionState().bankSelected.length });
+      }
+    } catch (e) {
+      setValidateError(errorText(e));
+    } finally {
+      validationRef.current = false;
+      setValidating(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void validateSelection();
+  }, [validateSelection]);
+
+  useEffect(() => {
+    if (selectedCount === 0 && validateError) setValidateError("");
+  }, [selectedCount, validateError]);
+
+  useEffect(() => {
+    setCreateError("");
+  }, [selectedIds, timerChoice, customMinutes]);
+
+  const timerPresets = useMemo(() => {
+    const raw = settingsQ.data?.timer_presets;
+    const seen = new Set<number>();
+    const out: number[] = [];
+    if (Array.isArray(raw)) {
+      for (const n of raw) {
+        if (typeof n !== "number" || !isValidCustomMinutes(n) || seen.has(n)) continue;
+        seen.add(n);
+        out.push(n);
+      }
+    }
+    out.sort((a, b) => a - b);
+    return out.length > 0 ? out : [30, 60, 90];
+  }, [settingsQ.data]);
+  const currentPreset = timerChoice.startsWith("p:") ? Number(timerChoice.slice(2)) : null;
+  const presetOptions =
+    currentPreset != null && isValidCustomMinutes(currentPreset) && !timerPresets.includes(currentPreset)
+      ? [...timerPresets, currentPreset].sort((a, b) => a - b)
+      : timerPresets;
+  const parsedCustom = parseCustomMinutes(customMinutes);
+  const timerValid = timerChoice !== "custom" || parsedCustom.ok;
+  let timerMinutes = 0;
+  if (timerChoice === "custom") timerMinutes = parsedCustom.ok ? parsedCustom.minutes : 0;
+  else if (currentPreset != null && isValidCustomMinutes(currentPreset)) timerMinutes = currentPreset;
+  const timerSummary =
+    timerChoice === "unlimited"
+      ? "不限时"
+      : timerChoice === "custom"
+        ? parsedCustom.ok
+          ? parsedCustom.minutes + " 分钟"
+          : "计时待修正"
+        : timerMinutes + " 分钟";
+  const timerError = timerChoice === "custom" && !parsedCustom.ok ? parsedCustom.message : "";
+  const canStart = selectedCount > 0 && !busy && timerValid && !validating && !validateError;
+  const barError = validateError ? "校验已选题目失败：" + validateError : createError || timerError;
+  const barHint = validating && selectedCount > 0 ? "正在校验已选题目…" : "";
 
   const basketGroups = useMemo(() => {
     const bySet = new Map<number, Question[]>();
@@ -640,36 +783,26 @@ export default function BankPage() {
   }, []);
 
   const toggleQuestion = useCallback((id: number) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+    const q = questionMap.get(id) ?? getSessionState().bankCatalog[id];
+    if (q) sessionActions.rememberQuestions([q]);
+    sessionActions.toggleBank(id);
+  }, [questionMap]);
+
+  const toggleGroup = useCallback((list: Question[]) => {
+    if (list.length === 0) return;
+    sessionActions.rememberQuestions(list);
+    const ids = list.map((q) => q.id);
+    const idSet = new Set(ids);
+    const current = getSessionState().bankSelected;
+    const allOn = ids.every((id) => current.includes(id));
+    if (allOn) sessionActions.replaceBank(current.filter((id) => !idSet.has(id)));
+    else sessionActions.addBank(ids);
   }, []);
 
-  const toggleGroup = useCallback(
-    (list: Question[]) => {
-      const ids = list.map((q) => q.id);
-      const allOn = ids.every((id) => selected.has(id));
-      setSelected((prev) => {
-        const next = new Set(prev);
-        for (const id of ids) {
-          if (allOn) next.delete(id);
-          else next.add(id);
-        }
-        return next;
-      });
-    },
-    [selected],
-  );
-
   const addGroup = useCallback((list: Question[]) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      for (const q of list) next.add(q.id);
-      return next;
-    });
+    if (list.length === 0) return;
+    sessionActions.rememberQuestions(list);
+    sessionActions.addBank(list.map((q) => q.id));
   }, []);
 
   const clearFilters = useCallback(() => {
@@ -684,20 +817,22 @@ export default function BankPage() {
   const selectAllFiltered = useCallback(async () => {
     if (selectingAll || totalQuestions === 0) return;
     if (allFilteredSelected) {
-      setSelected(new Set());
+      sessionActions.clearBank();
       setSelectedAllKey(null);
       return;
     }
     setSelectingAll(true);
     try {
       const ids = await api.listBankIds({ ...serverFilters });
+      const fetched: Question[] = [];
       for (let i = 0; i < ids.length; i += 200) {
         const chunk = ids.slice(i, i + 200);
         const list = await api.getQuestions(chunk);
-        for (const q of list) catalogRef.current.set(q.id, q);
+        fetched.push(...list);
       }
-      setSelected(new Set(ids));
-      setSelectedAllKey(bankKey);
+      sessionActions.rememberQuestions(fetched);
+      sessionActions.replaceBank(fetched.map((q) => q.id));
+      setSelectedAllKey(fetched.length === ids.length ? bankKey : null);
     } catch (e) {
       toast.error("读取筛选结果失败：" + errorText(e));
     } finally {
@@ -733,22 +868,33 @@ export default function BankPage() {
   );
 
   const startPractice = useCallback(async () => {
-    if (busy || selected.size === 0) return;
+    if (busy || !timerValid || validating || validateError) return;
+    const ids = selectedQuestions.map((q) => q.id);
+    if (ids.length === 0) return;
     setBusy(true);
+    setCreateError("");
     try {
-      const ids = Array.from(selected);
       const attemptId = await api.createAttempt({
         questionIds: ids,
         mode: "custom",
         title: "自选练习 · " + ids.length + " 题",
+        timeLimit: timerMinutes,
       });
-      nav("/exam/" + attemptId);
+      sessionActions.clearBank();
+      try {
+        await syncAttemptQueries(qc);
+      } catch {
+        /* 练习已创建成功；缓存刷新失败不阻断进入，后续页面会重新读取记录。 */
+      }
+      nav("/exam/" + attemptId, { state: { from: here } });
     } catch (e) {
-      toast.error(errorText(e));
+      const message = "创建练习失败：" + errorText(e);
+      setCreateError(message);
+      toast.error(message);
     } finally {
       setBusy(false);
     }
-  }, [busy, selected, nav]);
+  }, [busy, timerValid, validating, validateError, selectedQuestions, timerMinutes, qc, nav, here]);
 
   const confirmDeleteSet = useCallback(async () => {
     const target = deleteTarget;
@@ -757,16 +903,7 @@ export default function BankPage() {
     try {
       await api.deleteSet(target.id);
       qc.removeQueries({ queryKey: ["set", target.id] });
-      for (const [id, q] of Array.from(catalogRef.current.entries())) {
-        if (q.set_id === target.id) catalogRef.current.delete(id);
-      }
-      setSelected((prev) => {
-        const next = new Set(prev);
-        for (const id of Array.from(next)) {
-          if (!catalogRef.current.has(id)) next.delete(id);
-        }
-        return next;
-      });
+      sessionActions.dropSetFromBank(target.id);
       setSelSets((prev) => prev.filter((id) => id !== target.id));
       setDeleteTarget(null);
       toast.success("已删除试卷");
@@ -783,7 +920,7 @@ export default function BankPage() {
     } finally {
       setDeleteBusy(false);
     }
-  }, [deleteTarget, deleteBusy, questions, qc]);
+  }, [deleteTarget, deleteBusy, qc]);
 
   const beginRename = useCallback((s: SetSummary) => {
     cancelRenameRef.current = false;
@@ -816,7 +953,7 @@ export default function BankPage() {
   const openSetMenu = (event: ReactMouseEvent<HTMLButtonElement>, s: SetSummary) => {
     const rect = event.currentTarget.getBoundingClientRect();
     const width = 226;
-    const height = Math.min(420, 150 + folders.length * 32);
+    const height = Math.min(460, 190 + folders.length * 32);
     const x = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
     const y = Math.max(12, Math.min(rect.bottom + 6, window.innerHeight - height - 12));
     setMenu((prev) => (prev?.setId === s.id ? null : { setId: s.id, x, y }));
@@ -919,15 +1056,23 @@ export default function BankPage() {
     }
   }, [basketOpen]);
 
-  // 返回题库（例如从「查看试卷」或练习页回来）时保留上次的筛选与显示状态。
+  /** 底栏「查看」：展开选题篮；窄屏时滚动到选题篮位置，避免展开后还在页面顶部看不到。 */
+  const showBasket = useCallback(() => {
+    setBasketOpen(true);
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(max-width: 1180px)").matches) {
+      window.setTimeout(() => basketRef.current?.scrollIntoView?.({ behavior: "smooth", block: "end" }), 80);
+    }
+  }, []);
+
+  // 返回题库（例如从「查看试卷」或练习页回来）时保留上次的筛选、显示状态与选题篮排序。
   useEffect(() => {
     try {
-      const view: BankView = { query, display, sort, selTags, selQtypes, selSets, folderSel, density };
+      const view: BankView = { query, display, sort, selTags, selQtypes, selSets, folderSel, density, basketOrder };
       sessionStorage.setItem(VIEW_KEY, JSON.stringify(view));
     } catch {
       /* 隐私模式下只在本页生效 */
     }
-  }, [query, display, sort, selTags, selQtypes, selSets, folderSel, density]);
+  }, [query, display, sort, selTags, selQtypes, selSets, folderSel, density, basketOrder]);
 
   useEffect(() => {
     if (!menu) return;
@@ -1005,23 +1150,18 @@ export default function BankPage() {
     const folderName = folderNameFor(s.folder_id);
     const draft = draftBySet.get(s.id);
     const savedAt = draft ? fmtTime(draft.last_saved_at ?? draft.started_at) : "";
+    const lastNo = draft ? lastAttemptQuestionNumber(draft) : null;
+    const draftView = draft ? describeAttempt(draft, { now, lastNumber: lastNo }) : null;
+    const continueLabel = lastNo ? "继续第 " + lastNo + " 题" : "继续练习";
     return (
-      <article className="bk-set-card" key={s.id} aria-label={s.title}>
+      <article className="bk-set-card" key={s.id} aria-label={s.title} data-draft={draft ? "true" : "false"}>
         <div className="bk-set-top">
           <span className="bk-year" title="年份">{s.year ?? "未标"}</span>
           <span className="bk-source" title={s.source || "来源未标注"}>{shortSource(s.source) || "来源未标注"}</span>
-          <button
-            type="button"
-            className="bk-folder-badge"
-            onClick={(e) => openSetMenu(e, s)}
-            aria-haspopup="menu"
-            aria-expanded={menu?.setId === s.id}
-            title={"试卷操作 · 当前文件夹 " + folderName}
-          >
+          <span className="bk-folder-badge bk-folder-static" title={"所在文件夹：" + folderName}>
             <Folder size={11} aria-hidden="true" />
             <span>{folderName}</span>
-            <ChevronDown size={10} aria-hidden="true" />
-          </button>
+          </span>
           <button
             type="button"
             className="bk-more"
@@ -1029,7 +1169,7 @@ export default function BankPage() {
             aria-haspopup="menu"
             aria-expanded={menu?.setId === s.id}
             aria-label={"更多操作 " + s.title}
-            title="更多操作"
+            title="更多操作：重命名、移动到文件夹、重新开始、删除试卷"
           >
             <MoreHorizontal size={15} aria-hidden="true" />
           </button>
@@ -1066,20 +1206,9 @@ export default function BankPage() {
               }}
             />
           ) : (
-            <>
-              <h3 className="bk-set-title" onDoubleClick={() => beginRename(s)} title="双击可直接改名">
-                {s.title}
-              </h3>
-              <button
-                type="button"
-                className="bk-pencil"
-                onClick={() => beginRename(s)}
-                title="重命名试卷"
-                aria-label={"重命名 " + s.title}
-              >
-                <Pencil size={12} aria-hidden="true" />
-              </button>
-            </>
+            <h3 className="bk-set-title" onDoubleClick={() => beginRename(s)} title="双击可直接改名">
+              {s.title}
+            </h3>
           )}
         </div>
 
@@ -1108,33 +1237,18 @@ export default function BankPage() {
         </div>
 
         <div className="bk-set-foot">
-          {draft ? (
-            <div
-              title={"上次保存 " + savedAt}
-              style={{
-                display: "grid",
-                gap: 1,
-                minWidth: 0,
-                marginRight: "auto",
-                color: "var(--text-3)",
-                fontSize: 10.5,
-                fontWeight: 650,
-                lineHeight: 1.35,
-                whiteSpace: "nowrap",
-                fontVariantNumeric: "tabular-nums",
-              }}
-            >
-              <span>已答 {draft.answered_count}/{draft.question_count}</span>
-              <span>保存 {savedAt}</span>
+          {draft && draftView ? (
+            <div className="bk-draft-info" title={draftView.summary + " · 上次保存 " + savedAt}>
+              <span>{draftView.summary} · 保存 {savedAt}</span>
             </div>
           ) : null}
           {draft ? (
             <>
-              <Button size="sm" variant="primary" onClick={() => nav("/exam/" + draft.id)}>
+              <Button size="sm" variant="primary" onClick={() => nav("/exam/" + draft.id, { state: { from: here } })}>
                 <Play size={13} aria-hidden="true" />
-                继续练习
+                {continueLabel}
               </Button>
-              <Button size="sm" variant="ghost" onClick={() => nav("/sets/" + s.id + "/answers")}>
+              <Button size="sm" variant="ghost" onClick={() => nav("/sets/" + s.id + "/answers", { state: { from: here } })}>
                 <ListChecks size={13} aria-hidden="true" />
                 查看试卷
               </Button>
@@ -1145,7 +1259,7 @@ export default function BankPage() {
                 <Play size={13} aria-hidden="true" />
                 开始练习
               </Button>
-              <Button size="sm" onClick={() => nav("/sets/" + s.id + "/answers")}>
+              <Button size="sm" onClick={() => nav("/sets/" + s.id + "/answers", { state: { from: here } })}>
                 <ListChecks size={13} aria-hidden="true" />
                 查看试卷
               </Button>
@@ -1159,7 +1273,12 @@ export default function BankPage() {
   const currentMenuSet = menu ? setMap.get(menu.setId) : undefined;
 
   return (
-    <div className="page-fluid bank-page" ref={pageRef}>
+    <div
+      className="page-fluid bank-page"
+      ref={pageRef}
+      data-basket={basketOpen ? "open" : "closed"}
+      data-has-selection={selectedCount > 0 ? "true" : "false"}
+    >
       <header className="page-head">
         <div>
           <h1>题库</h1>
@@ -1167,7 +1286,6 @@ export default function BankPage() {
             {loading
               ? "正在读取题库…"
               : sets.length + " 份试卷 · " + (filtersActive ? "筛出 " + visibleSets.length + " 份 / " + totalQuestions + " 道题" : totalQuestions + " 道题") + (visibleQuestions.length < totalQuestions ? " · 已加载 " + visibleQuestions.length : "")}
-            {selected.size > 0 ? " · 已选 " + selected.size + " 题" : ""}
           </div>
         </div>
         <div className="acts">
@@ -1211,14 +1329,6 @@ export default function BankPage() {
           <option value="added_desc">添加时间 新→旧</option>
           <option value="added_asc">添加时间 旧→新</option>
         </select>
-
-        <div className="spacer" />
-
-        <span className="bk-picked">已选 <b>{selected.size}</b> 题</span>
-        <Button variant="primary" size="sm" onClick={startPractice} disabled={selected.size === 0 || busy}>
-          {busy ? <Loader2 size={14} className="bk-spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
-          练习所选
-        </Button>
       </div>
 
       {filtersActive ? (
@@ -1608,7 +1718,7 @@ export default function BankPage() {
                   <div className="bk-sec-head">
                     <div className="bk-sec-title">
                       <h2>题目</h2>
-                      <span className="bk-sec-count">{totalQuestions} 道 · {selected.size} 已选{visibleQuestions.length < totalQuestions ? " · 已加载 " + visibleQuestions.length : ""}</span>
+                      <span className="bk-sec-count">{totalQuestions} 道 · {selectedCount} 已选{visibleQuestions.length < totalQuestions ? " · 已加载 " + visibleQuestions.length : ""}</span>
                     </div>
                     <div className="bk-sec-acts">
                       <button
@@ -1781,19 +1891,25 @@ export default function BankPage() {
         </main>
 
         {basketOpen ? (
-          <aside className="bk-basket" aria-label="选题篮">
+          <aside className="bk-basket" aria-label="选题篮" ref={basketRef}>
             <div className="bk-basket-head">
               <ShoppingBasket size={15} aria-hidden="true" />
               <span className="bk-basket-title">选题篮</span>
-              <span className="pill-count">{selected.size}</span>
+              <span className="pill-count">{selectedCount}</span>
               <button type="button" className="bk-basket-toggle" onClick={() => setBasketOpen(false)} title="收起选题篮" aria-label="收起选题篮">
                 <ChevronRight size={15} aria-hidden="true" />
               </button>
             </div>
             <div className="bk-basket-stats">
-              <span><b>{selected.size}</b> 题</span>
+              <span><b>{selectedCount}</b> 题</span>
               <span><b>{selectedPoints}</b> 分</span>
             </div>
+            {selectedQuestions.length > 0 ? (
+              <div className="bk-basket-order" role="group" aria-label="选题篮排序">
+                <button type="button" data-on={basketOrder === "set"} onClick={() => setBasketOrder("set")}>按试卷</button>
+                <button type="button" data-on={basketOrder === "picked"} onClick={() => setBasketOrder("picked")}>按选择顺序</button>
+              </div>
+            ) : null}
 
             {selectedQuestions.length === 0 ? (
               <div className="bk-basket-empty">
@@ -1803,20 +1919,20 @@ export default function BankPage() {
               </div>
             ) : (
               <div className="bk-basket-body">
-                {basketGroups.map((g) => (
-                  <div className="bk-basket-group" key={g.id}>
+                {basketOrder === "picked" ? (
+                  <div className="bk-basket-group">
                     <div className="bk-basket-set">
-                      <span className="truncate" title={g.title}>{g.title}</span>
-                      <span className="bk-basket-n">{g.questions.length}</span>
+                      <span className="truncate">按选择顺序</span>
+                      <span className="bk-basket-n">{selectedQuestions.length}</span>
                     </div>
                     <div className="bk-basket-chips">
-                      {g.questions.map((q) => (
+                      {selectedQuestions.map((q) => (
                         <button
                           type="button"
                           className="bk-bchip"
                           key={q.id}
-                          onClick={() => toggleQuestion(q.id)}
-                          title={"移除第 " + shortNo(q) + " 题"}
+                          onClick={() => sessionActions.removeBank(q.id)}
+                          title={"移除第 " + shortNo(q) + " 题 · " + (setMap.get(q.set_id)?.title ?? "试卷 " + q.set_id)}
                         >
                           {shortNo(q)}
                           <X size={10} aria-hidden="true" />
@@ -1824,37 +1940,141 @@ export default function BankPage() {
                       ))}
                     </div>
                   </div>
-                ))}
+                ) : (
+                  basketGroups.map((g) => (
+                    <div className="bk-basket-group" key={g.id}>
+                      <div className="bk-basket-set">
+                        <span className="truncate" title={g.title}>{g.title}</span>
+                        <span className="bk-basket-n">{g.questions.length}</span>
+                      </div>
+                      <div className="bk-basket-chips">
+                        {g.questions.map((q) => (
+                          <button
+                            type="button"
+                            className="bk-bchip"
+                            key={q.id}
+                            onClick={() => sessionActions.removeBank(q.id)}
+                            title={"移除第 " + shortNo(q) + " 题"}
+                          >
+                            {shortNo(q)}
+                            <X size={10} aria-hidden="true" />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ))
+                )}
               </div>
             )}
 
             <div className="bk-basket-foot">
-              <Button variant="primary" onClick={startPractice} disabled={selected.size === 0 || busy}>
+              <div className="bk-timing">
+                <label className="bk-timer">
+                  <span>计时</span>
+                  <select
+                    className="select bk-timer-select"
+                    aria-label="计时"
+                    value={timerChoice}
+                    onChange={(e) => setTimerChoice(e.target.value)}
+                  >
+                    <option value="unlimited">不限时</option>
+                    {presetOptions.map((n) => (
+                      <option key={n} value={`p:${n}`}>{n} 分钟</option>
+                    ))}
+                    <option value="custom">自定义</option>
+                  </select>
+                </label>
+                {timerChoice === "custom" ? (
+                  <input
+                    className="input bk-timer-custom"
+                    value={customMinutes}
+                    onChange={(e) => setCustomMinutes(e.target.value)}
+                    placeholder="分钟数"
+                    inputMode="numeric"
+                    aria-label="自定义分钟数"
+                    aria-invalid={!parsedCustom.ok}
+                    aria-describedby={timerError ? "bk-timer-error" : undefined}
+                  />
+                ) : null}
+                {timerError ? (
+                  <span id="bk-timer-error" className="bk-timer-error" role="alert">{timerError}</span>
+                ) : null}
+              </div>
+              {selectedCount > 0 && validating ? (
+                <div className="bk-start-hint" role="status">正在校验已选题目…</div>
+              ) : null}
+              {selectedCount > 0 && validateError ? (
+                <div className="bk-start-error" role="alert">
+                  校验已选题目失败：{validateError}
+                  <button type="button" className="bk-link" onClick={() => void validateSelection()}>重试</button>
+                </div>
+              ) : null}
+              {createError ? <div className="bk-start-error" role="alert">{createError}</div> : null}
+              <Button variant="primary" onClick={() => void startPractice()} disabled={!canStart} aria-busy={busy || undefined}>
                 {busy ? <Loader2 size={15} className="bk-spin" aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
-                练习所选
+                {busy ? "正在创建…" : "开始练习（" + selectedCount + " 题）"}
               </Button>
-              <Button variant="ghost" size="sm" onClick={() => setSelected(new Set())} disabled={selected.size === 0}>清空</Button>
+              <Button variant="ghost" size="sm" onClick={() => sessionActions.clearBank()} disabled={selectedCount === 0 || busy}>清空</Button>
             </div>
           </aside>
         ) : (
-          <aside className="bk-basket bk-basket-mini" aria-label="选题篮（已收起）">
+          <aside className="bk-basket bk-basket-mini" aria-label="选题篮（已收起）" ref={basketRef}>
             <button type="button" className="bk-basket-toggle" onClick={() => setBasketOpen(true)} title="展开选题篮" aria-label="展开选题篮">
               <ChevronLeft size={14} aria-hidden="true" />
             </button>
             <ShoppingBasket size={18} aria-hidden="true" />
-            <span className="pill-count">{selected.size}</span>
+            <span className="pill-count">{selectedCount}</span>
           </aside>
         )}
       </div>
+
+      {selectedCount > 0 ? (
+        <div className="bk-bottombar" role="region" aria-label="已选题目与开练">
+          <div className="bk-bottombar-info">
+            <b>已选 {selectedCount} 题</b>
+            <span>{selectedPoints} 分 · 计时：{timerSummary}</span>
+          </div>
+          <div className="bk-bottombar-acts">
+            <Button size="sm" variant="soft" onClick={showBasket}>查看</Button>
+            <Button size="sm" variant="primary" onClick={() => void startPractice()} disabled={!canStart} aria-busy={busy || undefined}>
+              {busy ? <Loader2 size={14} className="bk-spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
+              {busy ? "正在创建…" : "开练"}
+            </Button>
+          </div>
+          {barError ? (
+            <div className="bk-bottombar-error" role="alert">
+              {barError}
+              {validateError ? (
+                <button type="button" className="bk-link" onClick={() => void validateSelection()}>重试</button>
+              ) : null}
+            </div>
+          ) : null}
+          {barHint ? <div className="bk-bottombar-hint" role="status">{barHint}</div> : null}
+        </div>
+      ) : null}
 
       {menu && currentMenuSet ? (
         <div
           className="bk-menu panel"
           ref={menuRef}
           role="menu"
-          aria-label="移动试卷到文件夹"
+          aria-label="试卷操作"
           style={{ top: menu.y, left: menu.x }}
         >
+          <div className="bk-menu-label">试卷操作</div>
+          <button
+            type="button"
+            className="bk-menu-item"
+            role="menuitem"
+            onClick={() => {
+              beginRename(currentMenuSet);
+              setMenu(null);
+            }}
+          >
+            <Pencil size={14} aria-hidden="true" />
+            <span>重命名</span>
+          </button>
+          <div className="bk-menu-sep" role="separator" />
           <div className="bk-menu-label">移动到文件夹</div>
           <button type="button" className="bk-menu-item" role="menuitem" onClick={() => void moveSet(menu.setId, null)}>
             <Inbox size={14} aria-hidden="true" />
@@ -1936,6 +2156,35 @@ export default function BankPage() {
       </Modal>
 
       <Modal
+        open={missingNotice !== null}
+        onClose={() => setMissingNotice(null)}
+        title="部分已选题目已不存在"
+        width={460}
+      >
+        {missingNotice ? (
+          <div className="bk-missing">
+            <div className="bk-del-warn">
+              <AlertTriangle size={18} aria-hidden="true" />
+              <div>
+                <b>有 {missingNotice.labels.length} 道已选题目已不存在</b>
+                <p className="small muted">
+                  可能已被删除。已自动从选题篮移除{missingNotice.kept > 0 ? "，其余 " + missingNotice.kept + " 道题保留" : "，选题篮已清空"}。
+                </p>
+              </div>
+            </div>
+            <ul className="bk-missing-list">
+              {missingNotice.labels.map((label, index) => (
+                <li key={index}>{label}</li>
+              ))}
+            </ul>
+            <div className="bk-del-acts">
+              <Button size="sm" variant="primary" onClick={() => setMissingNotice(null)}>知道了</Button>
+            </div>
+          </div>
+        ) : null}
+      </Modal>
+
+      <Modal
         open={tagBoardOpen}
         onClose={() => setTagBoardOpen(false)}
         title="管理标签"
@@ -1954,7 +2203,7 @@ export default function BankPage() {
         onStarted={(attemptId) => {
           setPracticeTarget(null);
           void qc.invalidateQueries({ queryKey: ["records"] });
-          nav("/exam/" + attemptId);
+          nav("/exam/" + attemptId, { state: { from: here } });
         }}
       />
     </div>

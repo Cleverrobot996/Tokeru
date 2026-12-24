@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useId, useRef } from "react";
+import { createPortal } from "react-dom";
 import clsx from "clsx";
 import { ArrowLeft, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
@@ -53,28 +54,98 @@ export function Modal({
   children: ReactNode;
   width?: number;
 }) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const restoreRef = useRef<HTMLElement | null>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const titleId = useId();
+
   useEffect(() => {
     if (!open) return;
+    const token = Symbol("modal");
+    modalStack.push(token);
+    restoreRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusTimer = window.setTimeout(() => {
+      const root = dialogRef.current;
+      if (!root) return;
+      const preferred = root.querySelector<HTMLElement>("[data-autofocus]");
+      const closeBtn = root.querySelector<HTMLElement>(".modal-close");
+      const first = focusableInside(root)[0];
+      (preferred ?? closeBtn ?? first ?? root).focus();
+    }, 0);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (modalStack[modalStack.length - 1] !== token) return;
+      if (e.isComposing) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeRef.current();
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const root = dialogRef.current;
+      if (!root) return;
+      const items = focusableInside(root);
+      if (!items.length) {
+        e.preventDefault();
+        root.focus();
+        return;
+      }
+      const active = document.activeElement;
+      const idx = items.indexOf(active as HTMLElement);
+      if (e.shiftKey) {
+        if (idx <= 0) {
+          e.preventDefault();
+          items[items.length - 1].focus();
+        }
+      } else if (idx < 0 || idx === items.length - 1) {
+        e.preventDefault();
+        items[0].focus();
+      }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      window.clearTimeout(focusTimer);
+      document.removeEventListener("keydown", onKey, true);
+      const idx = modalStack.indexOf(token);
+      if (idx >= 0) modalStack.splice(idx, 1);
+      const previous = restoreRef.current;
+      if (previous?.isConnected) window.requestAnimationFrame(() => previous.focus());
+    };
+  }, [open]);
   if (!open) return null;
-  return (
+  return createPortal(
     <>
       <div className="modal-backdrop" onClick={onClose} />
-      <div className="modal" style={{ width: width ? `min(92vw, ${width}px)` : undefined }} role="dialog" aria-modal="true">
+      <div
+        ref={dialogRef}
+        className="modal"
+        style={{ width: width ? `min(92vw, ${width}px)` : undefined }}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+      >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
-          <h3 style={{ margin: 0 }}>{title}</h3>
-          <Button variant="ghost" className="icon-btn" onClick={onClose} aria-label="关闭">
+          <h3 id={titleId} style={{ margin: 0 }}>{title}</h3>
+          <Button variant="ghost" className="icon-btn modal-close" onClick={onClose} aria-label="关闭">
             <X size={18} />
           </Button>
         </div>
         {children}
       </div>
-    </>
+    </>,
+    document.body,
+  );
+}
+
+const modalStack: symbol[] = [];
+
+function focusableInside(root: HTMLElement): HTMLElement[] {
+  const selector =
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return Array.from(root.querySelectorAll<HTMLElement>(selector)).filter(
+    (el) => el.getAttribute("aria-hidden") !== "true" && !el.hasAttribute("hidden"),
   );
 }
 

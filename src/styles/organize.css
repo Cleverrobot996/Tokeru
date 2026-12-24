@@ -2425,3 +2425,142 @@
   }
 }
 
+/* ---------- 复练清单：计时、失败重试与固定已选栏 ---------- */
+.mistakes-page .page-head {
+  flex-wrap: wrap;
+}
+
+.mistakes-acts {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.mistakes-timing {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mistakes-timer {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.mistakes-timer .select {
+  width: auto;
+  min-width: 112px;
+  padding-top: 8px;
+  padding-bottom: 8px;
+  padding-left: 12px;
+}
+
+.mistakes-custom {
+  width: 96px;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.mistakes-custom[aria-invalid="true"] {
+  border-color: var(--bad);
+}
+
+.mistakes-timer-error {
+  color: var(--bad);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.mistakes-errors {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.mistakes-error-panel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding: 11px 14px;
+  border: 1px solid color-mix(in srgb, var(--bad) 30%, var(--line));
+  border-radius: var(--radius-control);
+  background: var(--bad-soft);
+}
+
+.mistakes-errors .mistakes-error-panel {
+  margin-bottom: 0;
+}
+
+.mistakes-error-text {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  color: var(--bad);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.mistakes-error-text svg {
+  flex: none;
+  margin-top: 3px;
+}
+
+.mistakes-page[data-has-selection="true"] {
+  padding-bottom: 156px;
+}
+
+.mistakes-reviewbar {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  width: min(calc(100vw - 32px), 720px);
+  padding: 11px 14px 11px 18px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-group);
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-md);
+  transform: translateX(-50%);
+}
+
+.mistakes-reviewbar-count {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.mistakes-picked-row {
+  padding: 10px 12px;
+}
+
+.mistakes-picked-row:hover {
+  transform: none;
+  box-shadow: none;
+}
+
+.mistakes-picked-stem {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+

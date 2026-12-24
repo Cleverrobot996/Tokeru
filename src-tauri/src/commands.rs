@@ -338,9 +338,9 @@ pub(crate) fn self_grade_db(conn: &mut Connection, attempt_id: i64, question_id:
 }
 
 #[tauri::command]
-pub fn list_records(state: State<'_, Db>, from: Option<String>, to: Option<String>, limit: Option<i64>, offset: Option<i64>) -> R<RecordPage> {
+pub fn list_records(state: State<'_, Db>, from: Option<String>, to: Option<String>, limit: Option<i64>, offset: Option<i64>, status: Option<String>) -> R<RecordPage> {
     let conn = lock(&state);
-    let (records, total) = repo::list_records(&conn, from, to, limit, offset)?;
+    let (records, total) = repo::list_records(&conn, from, to, status, limit, offset)?;
     Ok(RecordPage { total, records })
 }
 
@@ -357,9 +357,9 @@ pub fn list_drafts(state: State<'_, Db>, set_id: Option<i64>, mode: Option<Strin
 }
 
 #[tauri::command]
-pub fn list_record_ids(state: State<'_, Db>, from: Option<String>, to: Option<String>) -> R<Vec<i64>> {
+pub fn list_record_ids(state: State<'_, Db>, from: Option<String>, to: Option<String>, status: Option<String>) -> R<Vec<i64>> {
     let conn = lock(&state);
-    repo::list_record_ids(&conn, from, to)
+    repo::list_record_ids(&conn, from, to, status)
 }
 
 #[tauri::command]
@@ -3291,11 +3291,55 @@ mod regression_tests {
         let summary = repo::attempt_summary(&conn, aid).unwrap();
         assert_eq!(summary.answered_count, 3);
         assert_eq!(summary.pending_count, 1, "只统计已作答且未判分的题，未作答空答案不算待评");
-        let (records, _) = repo::list_records(&conn, None, None, None, None).unwrap();
+        let (records, _) = repo::list_records(&conn, None, None, None, None, None).unwrap();
         assert_eq!(records[0].pending_count, 1);
         self_grade_db(&mut conn, aid, qs[1].id, 2).unwrap();
         let after = repo::attempt_summary(&conn, aid).unwrap();
         assert_eq!(after.pending_count, 0, "自评后不再待评");
+        drop(conn);
+        cleanup(db, dir);
+    }
+
+    #[test]
+    fn summaries_expose_timer_zeros_and_status_filters() {
+        let (db, dir) = temp_db("summary_extra_fields");
+        let text = r#"{ "set": {"title": "摘要卷"}, "sections": [{"key":"s1","title":"一"}], "questions": [
+            {"number":1,"section":"s1","qtype":"choice_single","stem":"选","options":[{"key":"A","text":"甲"},{"key":"B","text":"乙"}],"answer":{"kind":"choice","correct":["A"]}},
+            {"number":2,"section":"s1","qtype":"fill_blank","stem":"填","answer":{"kind":"text","accept":["1"]}},
+            {"number":3,"section":"s1","qtype":"short_answer","stem":"答","answer":{"kind":"reference","reference":"参考"}}
+        ]}"#;
+        let mut conn = db.conn.lock().unwrap();
+        let batch = import_confirm_text(&mut conn, text, None).unwrap();
+        let set_id: i64 = conn.query_row("SELECT set_id FROM import_batches WHERE id=?", params![batch], |r| r.get(0)).unwrap();
+        let qs = repo::get_set_detail(&conn, Some(set_id)).unwrap().questions;
+        let aid = create_attempt_db(&mut conn, Some(set_id), None, Some("exam".into()), None, Some(10)).unwrap();
+        let created = repo::attempt_summary(&conn, aid).unwrap();
+        assert_eq!(created.time_limit, 10);
+        assert!(created.timer_deadline_ms.is_some(), "摘要应与详情共用同一个持久截止值");
+        assert_eq!(created.zero_count, 0);
+        save_answer_db(&conn, aid, qs[0].id, "A".into(), None).unwrap();
+        save_answer_db(&conn, aid, qs[1].id, "9".into(), None).unwrap();
+        save_answer_db(&conn, aid, qs[2].id, "我的简答".into(), None).unwrap();
+        submit_attempt_db(&mut conn, aid).unwrap();
+        let pending = repo::attempt_summary(&conn, aid).unwrap();
+        assert_eq!(pending.pending_count, 1);
+        assert_eq!(pending.zero_count, 1);
+        assert_eq!(pending.total_score, 1);
+        assert_eq!(repo::list_records(&conn, None, None, Some("pending".into()), Some(50), Some(0)).unwrap().0.len(), 1);
+        assert_eq!(repo::list_records(&conn, None, None, Some("done".into()), Some(50), Some(0)).unwrap().0.len(), 0);
+        assert_eq!(repo::list_record_ids(&conn, None, None, Some("pending".into())).unwrap(), vec![aid]);
+        self_grade_db(&mut conn, aid, qs[2].id, 1).unwrap();
+        let done = repo::attempt_summary(&conn, aid).unwrap();
+        assert_eq!(done.pending_count, 0);
+        assert_eq!(done.zero_count, 1);
+        assert_eq!(done.total_score, 2);
+        assert_eq!(repo::list_records(&conn, None, None, Some("pending".into()), Some(50), Some(0)).unwrap().0.len(), 0);
+        assert_eq!(repo::list_records(&conn, None, None, Some("done".into()), Some(50), Some(0)).unwrap().0.len(), 1);
+        let in_progress = create_attempt_db(&mut conn, Some(set_id), None, Some("exam".into()), None, Some(0)).unwrap();
+        assert_eq!(repo::list_record_ids(&conn, None, None, Some("in_progress".into())).unwrap(), vec![in_progress]);
+        repo::add_mistake(&conn, qs[1].id, "result", Some(aid)).unwrap();
+        repo::add_mistake(&conn, qs[1].id, "result", Some(aid)).unwrap();
+        assert_eq!(repo::get_attempt_detail(&conn, aid).unwrap().registered_mistake_ids, vec![qs[1].id], "同一次练习重复登记不重复出现");
         drop(conn);
         cleanup(db, dir);
     }
@@ -3678,15 +3722,15 @@ mod regression_tests {
                 params![format!("旧记录{i}"), stamp, stamp],
             ).unwrap();
         }
-        let (page, total) = repo::list_records(&conn, None, None, Some(50), Some(0)).unwrap();
+        let (page, total) = repo::list_records(&conn, None, None, None, Some(50), Some(0)).unwrap();
         assert_eq!(total, 305, "记录总数应返回真实总数而不是固定上限");
         assert_eq!(page.len(), 50);
-        let (tail, total2) = repo::list_records(&conn, None, None, Some(50), Some(300)).unwrap();
+        let (tail, total2) = repo::list_records(&conn, None, None, None, Some(50), Some(300)).unwrap();
         assert_eq!(total2, 305);
         assert_eq!(tail.len(), 5, "第二页之后仍能翻到最早的数据");
-        let (old, old_total) = repo::list_records(&conn, Some("2026-01-01".into()), Some("2026-01-02".into()), Some(50), Some(0)).unwrap();
+        let (old, old_total) = repo::list_records(&conn, Some("2026-01-01".into()), Some("2026-01-02".into()), None, Some(50), Some(0)).unwrap();
         assert_eq!((old.len() as i64, old_total), (5, 5), "日期区间应下推到后端并在筛选结果上计数");
-        assert_eq!(repo::list_record_ids(&conn, Some("2026-01-01".into()), Some("2026-01-02".into())).unwrap().len(), 5);
+        assert_eq!(repo::list_record_ids(&conn, Some("2026-01-01".into()), Some("2026-01-02".into()), None).unwrap().len(), 5);
         let first = repo::list_bank(&conn, &BankFilters { limit: Some(1), offset: Some(1), sort: Some("number_asc".into()), archived: Some("active".into()), ..Default::default() }).unwrap();
         assert_eq!(first.total, 2);
         assert_eq!(first.questions.len(), 1);
@@ -4042,7 +4086,7 @@ mod regression_tests {
             save_answer_db(&conn, a, qs[0].id, "A".into(), Some(1)).unwrap();
             submit_attempt_db(&mut conn, a).unwrap();
         }
-        let (recent, total) = repo::list_records(&conn, None, None, Some(200), None).unwrap();
+        let (recent, total) = repo::list_records(&conn, None, None, None, Some(200), None).unwrap();
         assert_eq!(total, 202);
         assert_eq!(recent.len(), 200);
         assert!(recent.iter().all(|r| r.id != old_draft && r.id != old_pending), "旧草稿和旧待评应落在最近 200 条之外");
@@ -4061,6 +4105,36 @@ mod regression_tests {
         assert_eq!(drafts.iter().map(|d| d.id).collect::<Vec<_>>(), vec![old_draft]);
         assert!(repo::list_drafts(&conn, Some(set_id + 999), Some("exam".into())).unwrap().is_empty());
         assert!(repo::list_drafts(&conn, Some(set_id), Some("custom".into())).unwrap().is_empty());
+        drop(conn);
+        cleanup(db, dir);
+    }
+
+    #[test]
+    fn home_overview_prioritizes_overdue_and_earliest_deadline_beyond_twenty_drafts() {
+        let (db, dir) = temp_db("home-urgent-drafts");
+        let (set_id, _) = import_two(&db);
+        let mut conn = db.conn.lock().unwrap();
+        let overdue = create_attempt_db(&mut conn, Some(set_id), None, Some("exam".into()), Some("已到时".into()), Some(30)).unwrap();
+        let soon = create_attempt_db(&mut conn, Some(set_id), None, Some("exam".into()), Some("最早截止".into()), Some(30)).unwrap();
+        let later = create_attempt_db(&mut conn, Some(set_id), None, Some("exam".into()), Some("较晚截止".into()), Some(60)).unwrap();
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        conn.execute("UPDATE attempts SET timer_deadline_ms=? WHERE id=?", params![now_ms - 60_000, overdue]).unwrap();
+        conn.execute("UPDATE attempts SET timer_deadline_ms=? WHERE id=?", params![now_ms + 5 * 60_000, soon]).unwrap();
+        conn.execute("UPDATE attempts SET timer_deadline_ms=? WHERE id=?", params![now_ms + 15 * 60_000, later]).unwrap();
+        // 之后新建 22 份不限时的较新草稿；旧实现按最近记录截取会把已到时和最早截止的草稿挤出首页。
+        let mut newest_unlimited = 0;
+        for i in 0..22 {
+            newest_unlimited = create_attempt_db(&mut conn, Some(set_id), None, Some("exam".into()), Some(format!("较新不限时 {i}")), Some(0)).unwrap();
+        }
+        let overview = repo::home_overview(&conn).unwrap();
+        assert_eq!(overview.in_progress_count, 25, "数量仍按全库统计");
+        let ids: Vec<i64> = overview.drafts.iter().map(|d| d.id).collect();
+        assert_eq!(ids.len(), 20, "列表仍只取最紧急的 20 条");
+        assert_eq!(ids[0], overdue, "已到时草稿必须排在第一位");
+        assert_eq!(ids[1], soon, "最早的未到期限时草稿紧随其后");
+        assert_eq!(ids[2], later, "较晚截止的限时草稿仍优先于不限时草稿");
+        assert_eq!(ids[3], newest_unlimited, "余下按最近保存排序");
+        assert!(ids.contains(&overdue) && ids.contains(&soon), "大量较新草稿不能挤掉紧急任务");
         drop(conn);
         cleanup(db, dir);
     }

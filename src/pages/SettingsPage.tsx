@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useBlocker } from "react-router-dom";
 import { Check, ChevronDown, Copy, Database, Eye, Globe, KeyRound, Loader2, Palette, Plug, Plus, RefreshCw, Save, Sparkles, Timer, Type, X } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../lib/api";
@@ -8,7 +9,9 @@ import { useTheme, type Accent, type ThemeMode } from "../lib/theme";
 import { Button, Chip, Field, Modal, Switch } from "../components/ui";
 import { PaperSettings } from "../components/PaperSettings";
 import { loadPaperStyle, savePaperStyle, type PaperStyle } from "../lib/paper";
-import { isValidCustomMinutes, MAX_TIMER_MINUTES } from "../lib/timer";
+import { MAX_TIMER_MINUTES, parseCustomMinutes } from "../lib/timer";
+import { clearAttemptLocalState } from "../lib/attemptPosition";
+import { sessionActions } from "../lib/session";
 
 type Endpoint = "none" | AiProvider;
 
@@ -58,11 +61,66 @@ function errText(e: unknown) {
   return raw.replace(/^Error:\s*/i, "").trim() || "未知错误";
 }
 
+interface SettingsForm {
+  apiKey: string;
+  clearKey: boolean;
+  hasKey: boolean;
+  model: string;
+  baseUrl: string;
+  provider: AiProvider | "";
+  visionModel: string;
+  visionBaseUrl: string;
+  thinkingOrganize: boolean;
+  thinkingVision: boolean;
+  thinkingExplain: boolean;
+  prompt: string;
+  presets: number[];
+  defaultTimer: number;
+}
+
+/** 把已保存设置映射为可编辑表单；API Key 不落回输入框。 */
+function formFromSettings(s: AppSettings): SettingsForm {
+  return {
+    apiKey: "",
+    clearKey: false,
+    hasKey: s.has_api_key,
+    model: s.model ?? "",
+    baseUrl: s.base_url ?? "",
+    provider: s.provider ?? "",
+    visionModel: s.vision_model ?? "",
+    visionBaseUrl: s.vision_base_url ?? "",
+    thinkingOrganize: s.thinking_organize ?? false,
+    thinkingVision: s.thinking_vision ?? false,
+    thinkingExplain: s.thinking_explain ?? false,
+    prompt: s.custom_prompt ?? "",
+    presets: (s.timer_presets ?? []).filter((m) => Number.isFinite(m) && m > 0 && m <= MAX_TIMER_MINUTES),
+    defaultTimer: s.default_timer ?? 0,
+  };
+}
+
+/** 仅比较需手动保存的 AI 字段；自动保存的计时预设不参与离开拦截。 */
+function aiFormDirty(s: AppSettings | undefined, form: SettingsForm): boolean {
+  if (!s) return false;
+  return (
+    form.apiKey.trim() !== "" ||
+    form.clearKey ||
+    form.model !== (s.model ?? "") ||
+    form.baseUrl !== (s.base_url ?? "") ||
+    form.provider !== (s.provider ?? "") ||
+    form.visionModel !== (s.vision_model ?? "") ||
+    form.visionBaseUrl !== (s.vision_base_url ?? "") ||
+    form.thinkingOrganize !== (s.thinking_organize ?? false) ||
+    form.thinkingVision !== (s.thinking_vision ?? false) ||
+    form.thinkingExplain !== (s.thinking_explain ?? false) ||
+    form.prompt !== (s.custom_prompt ?? "")
+  );
+}
+
 export default function SettingsPage() {
   const { theme, accent, setAccent, setTheme } = useTheme();
   const q = useQuery({ queryKey: ["settings"], queryFn: api.getSettings });
   const qc = useQueryClient();
-  const [form, setForm] = useState({
+  const [form, setForm] = useState<SettingsForm>({
     apiKey: "",
     clearKey: false,
     hasKey: false,
@@ -83,6 +141,7 @@ export default function SettingsPage() {
   const [listing, setListing] = useState<"chat" | "vision" | null>(null);
   const [modelMenu, setModelMenu] = useState<"chat" | "vision" | null>(null);
   const [presetInput, setPresetInput] = useState("");
+  const [presetAttempted, setPresetAttempted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState<"chat" | "vision" | null>(null);
   /* 仅限本次会话：记录刚测试通过的模型名，不落库。 */
@@ -100,8 +159,48 @@ export default function SettingsPage() {
   const [mcpReadonly, setMcpReadonly] = useState(true);
   const [mcpBusy, setMcpBusy] = useState(false);
   const [mcpCopied, setMcpCopied] = useState("");
+  const [aiError, setAiError] = useState("");
+  const aiErrorRef = useRef("");
+  const [mcpError, setMcpError] = useState("");
+  const mcpErrorRef = useRef("");
+  const [leaveError, setLeaveError] = useState("");
+  const [leaving, setLeaving] = useState(false);
+  const leavingRef = useRef(false);
+  const bypassGuardRef = useRef(false);
+  const hydratedRef = useRef(false);
   const timerSavingRef = useRef(false);
   const timerPendingRef = useRef<{ presets: number[]; defaultTimer: number } | null>(null);
+  const presetErrorId = useId();
+
+  const aiDirty = aiFormDirty(q.data, form);
+  const mcpDirty = mcp
+    ? mcpEnabled !== mcp.enabled || mcpReadonly !== mcp.readonly || Number(mcpPort) !== mcp.port
+    : mcpEnabled || !mcpReadonly || mcpPort !== "17890";
+  const aiDirtyRef = useRef(aiDirty);
+  aiDirtyRef.current = aiDirty;
+  const mcpDirtyRef = useRef(mcpDirty);
+  mcpDirtyRef.current = mcpDirty;
+  const dirtyRef = useRef(aiDirty || mcpDirty);
+  dirtyRef.current = aiDirty || mcpDirty;
+
+  // 哈希路由下的页内跳转、侧栏链接与浏览器后退都先经过这里；同路径查询参数变化不拦截。
+  const blocker = useBlocker(
+    useCallback(
+      ({ currentLocation, nextLocation }: { currentLocation: { pathname: string }; nextLocation: { pathname: string } }) =>
+        !bypassGuardRef.current && dirtyRef.current && nextLocation.pathname !== currentLocation.pathname,
+      [],
+    ),
+  );
+
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!dirtyRef.current || bypassGuardRef.current) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
 
   function syncMcp(status: McpStatus) {
     setMcp(status);
@@ -112,24 +211,12 @@ export default function SettingsPage() {
 
   useEffect(() => {
     if (!q.data) return;
-    const s: AppSettings = q.data;
-    setForm({
-      apiKey: "",
-      clearKey: false,
-      hasKey: s.has_api_key,
-      model: s.model ?? "",
-      baseUrl: s.base_url ?? "",
-      provider: s.provider ?? "",
-      visionModel: s.vision_model ?? "",
-      visionBaseUrl: s.vision_base_url ?? "",
-      thinkingOrganize: s.thinking_organize ?? false,
-      thinkingVision: s.thinking_vision ?? false,
-      thinkingExplain: s.thinking_explain ?? false,
-      prompt: s.custom_prompt ?? "",
-      presets: (s.timer_presets ?? []).filter((m) => Number.isFinite(m) && m > 0 && m <= MAX_TIMER_MINUTES),
-      defaultTimer: s.default_timer ?? 0,
-    });
-    setEndpoint(s.provider || endpointOf(s.base_url ?? ""));
+    const fromSaved = formFromSettings(q.data);
+    // 首次载入与恢复备份时完整同步；此后保存 AI 设置只刷新 AI 基线，不覆盖自动保存的计时预设。
+    const preserveTimer = hydratedRef.current;
+    hydratedRef.current = true;
+    setForm((f) => (preserveTimer ? { ...fromSaved, presets: f.presets, defaultTimer: f.defaultTimer } : fromSaved));
+    setEndpoint(q.data.provider || endpointOf(q.data.base_url ?? ""));
   }, [q.data]);
 
   /* 地址、模型或 Key 一改动，上一次的「已连接」就不再可信。 */
@@ -211,8 +298,10 @@ export default function SettingsPage() {
     }
   }
 
-  async function saveAi() {
+  async function saveAi(): Promise<boolean> {
     setBusy(true);
+    aiErrorRef.current = "";
+    setAiError("");
     try {
       const saved = await api.saveSettings({
         apiKey: form.apiKey,
@@ -229,9 +318,15 @@ export default function SettingsPage() {
         custom_prompt: form.prompt,
       });
       setForm((f) => ({ ...f, apiKey: "", clearKey: false, hasKey: saved.has_api_key }));
+      qc.setQueryData(["settings"], saved);
       toast.success("AI 设置已保存");
+      return true;
     } catch (e) {
-      toast.error(`保存失败：${errText(e)}`);
+      const message = `保存失败：${errText(e)}`;
+      aiErrorRef.current = message;
+      setAiError(message);
+      toast.error(message);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -265,13 +360,15 @@ export default function SettingsPage() {
   }
 
   function addPreset() {
-    const n = Math.round(Number(presetInput));
-    if (!Number.isFinite(n) || !isValidCustomMinutes(n)) {
-      toast.error("请输入 1~1440 之间的分钟数。");
+    const parsed = parseCustomMinutes(presetInput);
+    if (!parsed.ok) {
+      setPresetAttempted(true);
       return;
     }
+    const n = parsed.minutes;
     if (form.presets.includes(n)) {
       setPresetInput("");
+      setPresetAttempted(false);
       return;
     }
     if (form.presets.length >= 8) {
@@ -280,6 +377,7 @@ export default function SettingsPage() {
     }
     persistTimer([...form.presets, n].sort((a, b) => a - b), form.defaultTimer);
     setPresetInput("");
+    setPresetAttempted(false);
   }
 
   function removePreset(n: number) {
@@ -311,20 +409,31 @@ export default function SettingsPage() {
     }
   }
 
-  async function applyMcp() {
+  async function applyMcp(): Promise<boolean> {
     const port = Math.round(Number(mcpPort));
     if (!Number.isFinite(port) || port < 1024 || port > 65535) {
-      toast.error("MCP 端口需要是 1024~65535 之间的整数。");
-      return;
+      const message = "MCP 端口需要是 1024~65535 之间的整数。";
+      mcpErrorRef.current = message;
+      setMcpError(message);
+      toast.error(message);
+      return false;
     }
     setMcpBusy(true);
+    mcpErrorRef.current = "";
+    setMcpError("");
     try {
       const status = await api.mcpConfigure({ enabled: mcpEnabled, port, readonly: mcpReadonly });
-      syncMcp(status);
+      // 返回了 lastError 说明新配置没有真正生效：不能把它当成已保存基线。
       if (status.lastError) throw new Error(status.lastError);
+      syncMcp(status);
       toast.success(status.enabled ? "MCP 已启动：127.0.0.1:" + status.port : "MCP 已停止");
+      return true;
     } catch (e) {
-      toast.error("MCP 操作失败：" + errText(e));
+      const message = "MCP 操作失败：" + errText(e);
+      mcpErrorRef.current = message;
+      setMcpError(message);
+      toast.error(message);
+      return false;
     } finally {
       setMcpBusy(false);
     }
@@ -341,6 +450,69 @@ export default function SettingsPage() {
       toast.error("重新生成失败：" + errText(e));
     } finally {
       setMcpBusy(false);
+    }
+  }
+
+  /** 放弃 AI 表单：恢复当前已保存基线，保留自动保存的计时字段。 */
+  function resetAiToSaved() {
+    const s = q.data;
+    if (!s) return;
+    const saved = formFromSettings(s);
+    setForm((f) => ({ ...saved, presets: f.presets, defaultTimer: f.defaultTimer }));
+    setEndpoint(s.provider || endpointOf(s.base_url ?? ""));
+    setTested({ chat: null, vision: null });
+    aiErrorRef.current = "";
+    setAiError("");
+  }
+
+  function resetMcpToSaved() {
+    if (mcp) {
+      syncMcp(mcp);
+    } else {
+      setMcpEnabled(false);
+      setMcpPort("17890");
+      setMcpReadonly(true);
+    }
+    mcpErrorRef.current = "";
+    setMcpError("");
+  }
+
+  function continueEditing() {
+    if (leavingRef.current) return;
+    setLeaveError("");
+    if (blocker.state === "blocked") blocker.reset();
+  }
+
+  function discardAndLeave() {
+    if (blocker.state !== "blocked" || leavingRef.current) return;
+    if (aiDirtyRef.current) resetAiToSaved();
+    if (mcpDirtyRef.current) resetMcpToSaved();
+    setLeaveError("");
+    bypassGuardRef.current = true;
+    blocker.proceed();
+  }
+
+  async function saveAndLeave() {
+    if (blocker.state !== "blocked" || leavingRef.current) return;
+    leavingRef.current = true;
+    setLeaving(true);
+    setLeaveError("");
+    const needAi = aiDirtyRef.current;
+    const needMcp = mcpDirtyRef.current;
+    try {
+      if (needAi && !(await saveAi())) {
+        setLeaveError(aiErrorRef.current || "AI 设置保存失败，请继续编辑后重试。");
+        return;
+      }
+      if (needMcp && !(await applyMcp())) {
+        setLeaveError(mcpErrorRef.current || "MCP 设置保存失败，请继续编辑后重试。");
+        return;
+      }
+      bypassGuardRef.current = true;
+      blocker.proceed();
+    } finally {
+      leavingRef.current = false;
+      setLeaving(false);
     }
   }
 
@@ -420,6 +592,11 @@ export default function SettingsPage() {
     setRestoring(name);
     try {
       const result = await api.restoreBackup(name);
+      // 恢复后旧练习/题目编号可能指向另一份数据：清掉续做位置、标记与跨页选择。
+      clearAttemptLocalState();
+      sessionActions.clearBank();
+      sessionActions.clearReview();
+      hydratedRef.current = false;
       setRestoreOpen(false);
       if (result?.missing_media?.length) {
         toast.warning(
@@ -448,9 +625,15 @@ export default function SettingsPage() {
   const canTest = !aiOff && !!form.baseUrl.trim() && !!form.model.trim() && (keyReady || local);
   const visionBase = form.visionBaseUrl.trim() || form.baseUrl.trim();
   const canTestVision = !aiOff && !!form.visionModel.trim() && !!visionBase && (keyReady || isLocalEndpoint(visionBase));
-  const mcpDirty = mcp
-    ? mcpEnabled !== mcp.enabled || mcpReadonly !== mcp.readonly || Number(mcpPort) !== mcp.port
-    : mcpEnabled || !mcpReadonly || mcpPort !== "17890";
+  const leaveOpen = blocker.state === "blocked";
+  const dirtyAreas: string[] = [];
+  if (aiDirty) dirtyAreas.push("AI 设置");
+  if (mcpDirty) dirtyAreas.push("MCP 设置");
+  const dirtySummary = dirtyAreas.length
+    ? `你修改了 ${dirtyAreas.join("、")}，但还没有保存${mcpDirty ? "并应用" : ""}。离开后，未保存的更改会丢失。`
+    : "还有未保存的更改。";
+  const parsedPreset = parseCustomMinutes(presetInput);
+  const presetError = !parsedPreset.ok && (presetInput !== "" || presetAttempted) ? parsedPreset.message : null;
 
   return (
     <main className="page page-narrow settings-page">
@@ -643,6 +826,11 @@ export default function SettingsPage() {
               ) : null}
             </>
           ) : null}
+          {aiError && !leaveOpen ? (
+            <div className="small" role="alert" style={{ color: "var(--bad)", fontWeight: 600, flexBasis: "100%" }}>
+              {aiError}
+            </div>
+          ) : null}
         </div>
       </section>
 
@@ -688,6 +876,11 @@ export default function SettingsPage() {
                 <RefreshCw size={14} /> 重置 Token
               </Button>
             </div>
+            {mcpError && !leaveOpen ? (
+              <div className="small" role="alert" style={{ color: "var(--bad)", fontWeight: 600, marginTop: 6 }}>
+                {mcpError}
+              </div>
+            ) : null}
           </div>
         </div>
 
@@ -764,24 +957,36 @@ export default function SettingsPage() {
               <span className="small muted">还没有预设。</span>
             )}
           </div>
-          <div className="settings-preset-add">
-            <input
-              className="input"
-              inputMode="numeric"
-              value={presetInput}
-              onChange={(e) => setPresetInput(e.target.value.replace(/[^0-9]/g, ""))}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  addPreset();
-                }
-              }}
-              placeholder="分钟数"
-              aria-label="新增预设分钟数"
-            />
-            <Button size="sm" onClick={addPreset} disabled={!presetInput}>
-              <Plus size={15} /> 添加
-            </Button>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+            <div className="settings-preset-add">
+              <input
+                className="input"
+                inputMode="numeric"
+                value={presetInput}
+                onChange={(e) => {
+                  setPresetInput(e.target.value);
+                  if (e.target.value === "") setPresetAttempted(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    addPreset();
+                  }
+                }}
+                placeholder="分钟数"
+                aria-label="新增预设分钟数"
+                aria-invalid={presetError ? true : undefined}
+                aria-describedby={presetError ? presetErrorId : undefined}
+              />
+              <Button size="sm" onClick={addPreset} disabled={!parsedPreset.ok}>
+                <Plus size={15} /> 添加
+              </Button>
+            </div>
+            {presetError ? (
+              <div id={presetErrorId} className="small" role="alert" style={{ color: "var(--bad)", fontWeight: 600, maxWidth: 220 }}>
+                {presetError}
+              </div>
+            ) : null}
           </div>
         </div>
 
@@ -846,6 +1051,22 @@ export default function SettingsPage() {
             ))}
           </div>
         )}
+      </Modal>
+
+      <Modal open={leaveOpen} onClose={continueEditing} title="有未保存的更改" width={460}>
+        <div className="panel-sub">{dirtySummary}</div>
+        {leaveError ? (
+          <div className="small" role="alert" style={{ color: "var(--bad)", fontWeight: 600, marginTop: 10 }}>
+            {leaveError}
+          </div>
+        ) : null}
+        <div className="form-actions" style={{ marginTop: 16, justifyContent: "flex-end" }}>
+          <Button variant="ghost" onClick={continueEditing} disabled={leaving} data-autofocus>继续编辑</Button>
+          <Button variant="danger" onClick={discardAndLeave} disabled={leaving}>放弃更改</Button>
+          <Button variant="primary" onClick={() => void saveAndLeave()} disabled={leaving}>
+            {leaving ? <Loader2 size={15} className="spin" /> : <Save size={15} />} 保存更改
+          </Button>
+        </div>
       </Modal>
     </main>
   );

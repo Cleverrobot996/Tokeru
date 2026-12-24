@@ -747,3 +747,25 @@ h1, h2, h3 { margin: 0; font-weight: 680; letter-spacing: -0.025em; line-height:
   line-height: 1.7;
 }
 .ai-grade-comment svg { flex: none; margin-top: 3px; color: var(--accent); }
+/* ---------- 交互重构补充：考试专注外壳、记录与键盘焦点 ---------- */
+.shell.shell-exam { grid-template-columns: minmax(0, 1fr) !important; }
+.shell.shell-exam .rail { display: none; }
+.modal:focus { outline: none; }
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 80%, transparent);
+  outline-offset: 2px;
+}
+.records-pick {
+  border: 0;
+  background: transparent;
+  padding: 4px;
+  color: var(--text-3);
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  flex: none;
+}
+.records-pick[aria-pressed="true"] { color: var(--accent-strong); }
+.records-pick:hover { background: var(--surface-2); }
+.records-row-sub { line-height: 1.65; }
+.records-delete-confirm p { margin: 0 0 10px; line-height: 1.75; }

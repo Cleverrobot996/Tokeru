@@ -706,7 +706,7 @@ export default function AnswersPage() {
                   <button type="button" className="btn" onClick={() => setStartOpen(true)}>
                     <RotateCcw size={15} /> 重新开始
                   </button>
-                  <button type="button" className="btn btn-primary" onClick={() => nav("/exam/" + draft.id)}>
+                  <button type="button" className="btn btn-primary" onClick={() => nav("/exam/" + draft.id, { state: { from: loc.pathname + loc.search } })}>
                     <Play size={15} /> 继续练习
                   </button>
                 </>
@@ -966,7 +966,7 @@ export default function AnswersPage() {
         onStarted={(attemptId) => {
           setStartOpen(false);
           void qc.invalidateQueries({ queryKey: ["records"] });
-          nav("/exam/" + attemptId);
+          nav("/exam/" + attemptId, { state: { from: loc.pathname + loc.search } });
         }}
       />
 

@@ -24,11 +24,12 @@ import { toast } from "sonner";
 import { api } from "../lib/api";
 import { buildPrompt, JSON_TEMPLATE } from "../lib/importPrompt";
 import { richInlineHtml, richStemHtml } from "../lib/richText";
-import type { ImportedBatch, ImportPreview, Question } from "../lib/types";
+import type { ImportPreview, Question } from "../lib/types";
 import { PaperDoc } from "../components/PaperView";
 import type { PaperGroup } from "../components/PaperView";
 import { Button, Modal } from "../components/ui";
 import { pdfFileToText } from "../lib/pdf";
+import { getSessionState, sessionActions, useSessionState } from "../lib/session";
 import "../styles/import.css";
 
 const STEPS = ["材料", "核对", "保存"];
@@ -49,6 +50,15 @@ const EMPTY_MATERIAL = "【把试卷材料粘贴到这里】";
 const MAX_TEXT_FILE = 8 * 1024 * 1024;
 const MAX_PDF_FILE = 100 * 1024 * 1024;
 const PDF_MAX_PAGES = 50;
+/** 输入版本号随内存草稿跨页面实例延续，页面离开再返回后旧请求也不会误判为最新。 */
+const inputVersionRef: { current: number } = { current: 0 };
+
+type PreviewTarget = "text" | "pasteBack";
+
+function previewSource(draft: { text: string; pasteBack: string }, target: PreviewTarget): string {
+  return target === "text" ? draft.text.trim() : draft.pasteBack.trim();
+}
+
 type MaterialCheck =
   | { kind: "empty" }
   | { kind: "json"; count: number; title: string }
@@ -198,33 +208,29 @@ async function copyText(value: string, ok: string) {
 export default function ImportPage() {
   const nav = useNavigate();
   const qc = useQueryClient();
-  const [step, setStep] = useState(0);
-  const [reached, setReached] = useState(0);
-  const [text, setText] = useState("");
-  const [importText, setImportText] = useState("");
-  const [fileName, setFileName] = useState("");
-  const [title, setTitle] = useState("");
-  const [extra, setExtra] = useState("");
-  const [pasteBack, setPasteBack] = useState("");
+  const { importDraft: draft } = useSessionState();
+  const {
+    step, reached, text, importText, fileName, title, extra, pasteBack,
+    aiOpen, preview, reviewTab, batchId, batchInfo, imported, fileInfo,
+  } = draft;
   const [dragging, setDragging] = useState(false);
   const [promptPreviewOpen, setPromptPreviewOpen] = useState(false);
-  const [aiOpen, setAiOpen] = useState(false);
-  const [preview, setPreview] = useState<ImportPreview | null>(null);
-  const [reviewTab, setReviewTab] = useState<"table" | "paper">("table");
   const [flashQid, setFlashQid] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
-  const [batchId, setBatchId] = useState<number | null>(null);
-  const [batchInfo, setBatchInfo] = useState<ImportedBatch | null>(null);
   const [batchError, setBatchError] = useState("");
-  const [imported, setImported] = useState(0);
   const [confirmUndo, setConfirmUndo] = useState(false);
-  const [fileInfo, setFileInfo] = useState("");
   const [fileLoading, setFileLoading] = useState(false);
   const [loadingName, setLoadingName] = useState("");
   const [windowDrag, setWindowDrag] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
   const windowDragDepth = useRef(0);
+
+  /** 输入内容每变一次就递增；迟到的校验结果据此作废。 */
+  function bumpInputVersion(): number {
+    inputVersionRef.current += 1;
+    return inputVersionRef.current;
+  }
 
   const materialCheck = useMemo(() => inspectMaterial(text), [text]);
   const prompt = useMemo(
@@ -275,8 +281,7 @@ export default function ImportPage() {
   );
 
   function go(next: number) {
-    setStep(next);
-    setReached((r) => Math.max(r, next));
+    sessionActions.updateImport((d) => ({ step: next, reached: Math.max(d.reached, next) }));
   }
 
   useEffect(() => {
@@ -290,31 +295,38 @@ export default function ImportPage() {
   }, [flashQid]);
 
   function resetMaterial() {
-    setText("");
-    setImportText("");
-    setFileName("");
-    setFileInfo("");
-    setPasteBack("");
-    setAiOpen(false);
+    bumpInputVersion();
+    // 只清理与材料相关的草稿；标题和额外要求按原逻辑保留。
+    sessionActions.updateImport(() => ({
+      text: "",
+      importText: "",
+      fileName: "",
+      fileInfo: "",
+      pasteBack: "",
+      aiOpen: false,
+      preview: null,
+      batchId: null,
+      batchInfo: null,
+      imported: 0,
+      reviewTab: "table",
+    }));
     setPromptPreviewOpen(false);
-    setPreview(null);
-    setBatchId(null);
-    setBatchInfo(null);
     setBatchError("");
     setConfirmUndo(false);
     setDragging(false);
     setWindowDrag(false);
-    setReviewTab("table");
     setFlashQid(null);
   }
 
   function startOver() {
-    resetMaterial();
-    setTitle("");
-    setExtra("");
-    setImported(0);
-    setStep(0);
-    setReached(0);
+    bumpInputVersion();
+    sessionActions.resetImport();
+    setPromptPreviewOpen(false);
+    setBatchError("");
+    setConfirmUndo(false);
+    setDragging(false);
+    setWindowDrag(false);
+    setFlashQid(null);
   }
 
   function copyMaterialPrompt() {
@@ -341,27 +353,35 @@ export default function ImportPage() {
       toast.error("文件超过 8 MB，先精简后再导入。");
       return;
     }
-    setPreview(null);
-    setBatchId(null);
-    setBatchInfo(null);
+    // 替换文件即开始新的输入版本，之前在途的校验结果全部作废。
+    const version = bumpInputVersion();
+    sessionActions.updateImport(() => ({
+      preview: null,
+      batchId: null,
+      batchInfo: null,
+      aiOpen: false,
+      pasteBack: "",
+      reviewTab: "table",
+      text: "",
+      importText: "",
+      fileName: file.name,
+      fileInfo: "",
+    }));
     setBatchError("");
-    setAiOpen(false);
-    setPasteBack("");
-    setReviewTab("table");
     setFlashQid(null);
-    setText("");
-    setImportText("");
-    setFileName(file.name);
-    setFileInfo("");
 
     if (!isPdf) {
       try {
         const content = await file.text();
-        setText(content);
-        setFileInfo(file.name.toLowerCase().endsWith(".json") ? "JSON 文件" : "文本文件");
+        if (inputVersionRef.current !== version) return;
+        bumpInputVersion();
+        sessionActions.patchImport({
+          text: content,
+          fileInfo: file.name.toLowerCase().endsWith(".json") ? "JSON 文件" : "文本文件",
+        });
         if (!content.trim()) toast.error("这个文件是空的。");
       } catch (e) {
-        toast.error("文件读取失败：" + errorText(e));
+        if (inputVersionRef.current === version) toast.error("文件读取失败：" + errorText(e));
       }
       return;
     }
@@ -370,16 +390,22 @@ export default function ImportPage() {
     setLoadingName(file.name);
     try {
       const res = await pdfFileToText(file, PDF_MAX_PAGES);
-      setText(res.text);
-      setFileInfo("PDF · 已提取 " + res.pages + " 页文字");
+      if (inputVersionRef.current !== version) return;
+      bumpInputVersion();
+      sessionActions.patchImport({
+        text: res.text,
+        fileInfo: "PDF · 已提取 " + res.pages + " 页文字",
+      });
       if (res.pages < res.totalPages) {
         toast.info("PDF 共 " + res.totalPages + " 页，只读取前 " + res.pages + " 页；需要更多内容可拆分后分批导入。");
       } else {
         toast.success("已读取 PDF 的 " + res.pages + " 页文字");
       }
     } catch (e) {
-      setFileInfo("PDF · 读取失败");
-      toast.error("PDF 读取失败：" + errorText(e));
+      if (inputVersionRef.current === version) {
+        sessionActions.patchImport({ fileInfo: "PDF · 读取失败" });
+        toast.error("PDF 读取失败：" + errorText(e));
+      }
     } finally {
       setFileLoading(false);
       setLoadingName("");
@@ -431,20 +457,25 @@ export default function ImportPage() {
 
   async function pasteFromClipboard() {
     if (fileLoading) return toast.error("正在读取 PDF，稍等。");
+    const version = inputVersionRef.current;
     try {
       const t = await navigator.clipboard.readText();
       if (!t.trim()) return toast.error("剪贴板是空的。");
-      setText(t);
-      setImportText("");
-      setFileName("");
-      setFileInfo("来自剪贴板");
-      setPreview(null);
-      setBatchId(null);
-      setBatchInfo(null);
+      if (inputVersionRef.current !== version || getSessionState().importDraft.step !== 0) return;
+      bumpInputVersion();
+      sessionActions.patchImport({
+        text: t,
+        importText: "",
+        fileName: "",
+        fileInfo: "来自剪贴板",
+        preview: null,
+        batchId: null,
+        batchInfo: null,
+        aiOpen: false,
+        pasteBack: "",
+        reviewTab: "table",
+      });
       setBatchError("");
-      setAiOpen(false);
-      setPasteBack("");
-      setReviewTab("table");
       setFlashQid(null);
       toast.success("已粘贴剪贴板内容");
     } catch {
@@ -453,25 +484,38 @@ export default function ImportPage() {
   }
 
   async function runPreview(source?: string, notifyError = true): Promise<boolean> {
-    const input = (source ?? text).trim();
+    const target: PreviewTarget = source === undefined ? "text" : "pasteBack";
+    const current = getSessionState().importDraft;
+    const input = (source ?? current.text).trim();
     if (!input) {
       if (notifyError) toast.error("先放入材料。");
       return false;
     }
+    const version = inputVersionRef.current;
+    if (previewSource(current, target) !== input) return false;
+    setBatchError("");
     setBusy(true);
     try {
-      const p = await api.previewImport({ text: input, title: title || undefined, kind: "json" });
+      const p = await api.previewImport({ text: input, title: current.title || undefined, kind: "json" });
+      const latest = getSessionState().importDraft;
+      // 等待期间输入被修改、清空、替换文件或重置：旧结果静默作废。
+      if (inputVersionRef.current !== version || previewSource(latest, target) !== input) return false;
       if (!p.questions.length) {
         if (notifyError) toast.error("没有读到题目，检查 JSON 结构。");
         return false;
       }
-      setPreview(p);
-      setImportText(input);
-      setReviewTab("table");
+      sessionActions.updateImport((d) => ({
+        preview: p,
+        importText: input,
+        reviewTab: "table",
+        step: 1,
+        reached: Math.max(d.reached, 1),
+      }));
       setFlashQid(null);
-      go(1);
       return true;
     } catch (e) {
+      const latest = getSessionState().importDraft;
+      if (inputVersionRef.current !== version || previewSource(latest, target) !== input) return false;
       if (notifyError) toast.error("预览失败：" + errorText(e));
       return false;
     } finally {
@@ -480,16 +524,19 @@ export default function ImportPage() {
   }
 
   async function usePasted() {
-    const source = pasteBack.trim();
+    const source = getSessionState().importDraft.pasteBack.trim();
     if (!source) return toast.error("先粘贴 AI 返回的 JSON。");
-    if (await runPreview(source)) setPasteBack("");
+    // 校验通过后保留回贴稿：回到「材料」还能就地修改这份转换稿；
+    // 修改回贴框时由 onChange 递增输入版本并作废旧 preview / importText。
+    await runPreview(source);
   }
 
   function locateWarning(warning: string) {
-    if (!preview) return;
-    const target = findWarningQuestion(warning, preview.questions, preview.sections);
+    const currentPreview = getSessionState().importDraft.preview;
+    if (!currentPreview) return;
+    const target = findWarningQuestion(warning, currentPreview.questions, currentPreview.sections);
     if (!target) return;
-    setReviewTab("paper");
+    sessionActions.patchImport({ reviewTab: "paper" });
     setFlashQid(target.id);
     window.setTimeout(() => {
       document.getElementById("paper-q-" + target.id)?.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -497,22 +544,27 @@ export default function ImportPage() {
   }
 
   async function confirmImport() {
-    if (!preview || !preview.questions.length || !importText) return;
+    const current = getSessionState().importDraft;
+    const currentPreview = current.preview;
+    const validatedText = current.importText;
+    if (!currentPreview || !currentPreview.questions.length || !validatedText) return;
     setBusy(true);
     try {
-      const id = await api.confirmImport({ text: importText, title: title || preview.title });
-      setBatchId(id);
-      setImported(preview.questions.length);
-      setBatchInfo(null);
+      const id = await api.confirmImport({ text: validatedText, title: current.title || currentPreview.title });
+      sessionActions.patchImport({
+        batchId: id,
+        imported: currentPreview.questions.length,
+        batchInfo: null,
+      });
       setBatchError("");
       try {
-        setBatchInfo(await api.getImportBatch(id));
+        sessionActions.patchImport({ batchInfo: await api.getImportBatch(id) });
       } catch (e) {
         setBatchError("读取导入详情失败：" + errorText(e));
       }
       await qc.invalidateQueries();
       go(2);
-      toast.success("已导入 " + preview.questions.length + " 道题");
+      toast.success("已导入 " + currentPreview.questions.length + " 道题");
     } catch (e) {
       toast.error("导入失败：" + errorText(e));
     } finally {
@@ -521,13 +573,15 @@ export default function ImportPage() {
   }
 
   async function openImported() {
-    if (!batchId || busy) return;
-    let info = batchInfo;
+    const current = getSessionState().importDraft;
+    const id = current.batchId;
+    if (!id || busy) return;
+    let info = current.batchInfo;
     if (!info) {
       setBusy(true);
       try {
-        info = await api.getImportBatch(batchId);
-        setBatchInfo(info);
+        info = await api.getImportBatch(id);
+        sessionActions.patchImport({ batchInfo: info });
         setBatchError("");
       } catch (e) {
         setBatchError("读取导入详情失败：" + errorText(e));
@@ -539,11 +593,34 @@ export default function ImportPage() {
     nav("/sets/" + info.set_id + "/answers");
   }
 
-  async function undo() {
-    if (!batchId) return;
+  /** 展开撤销确认前，若尚未拿到批次详情则先补读一次；读不到也仍可凭 batchId 撤销。 */
+  async function askUndo() {
+    const current = getSessionState().importDraft;
+    const id = current.batchId;
+    if (!id || busy) return;
+    if (current.batchInfo) {
+      setConfirmUndo(true);
+      return;
+    }
     setBusy(true);
     try {
-      await api.undoImport(batchId);
+      const info = await api.getImportBatch(id);
+      sessionActions.patchImport({ batchInfo: info });
+      setBatchError("");
+    } catch (e) {
+      setBatchError("读取导入详情失败：" + errorText(e));
+    } finally {
+      setBusy(false);
+      setConfirmUndo(true);
+    }
+  }
+
+  async function undo() {
+    const id = getSessionState().importDraft.batchId;
+    if (!id) return;
+    setBusy(true);
+    try {
+      await api.undoImport(id);
       await qc.invalidateQueries();
       toast.success("已撤销本次导入");
       startOver();
@@ -593,7 +670,7 @@ export default function ImportPage() {
             className="import-step"
             data-state={step === i ? "on" : i < step ? "done" : "todo"}
             disabled={i > reached || (step === 2 && i < step)}
-            onClick={() => setStep(i)}
+            onClick={() => sessionActions.patchImport({ step: i })}
           >
             <span className="no">{i < step ? <Check size={15} /> : i + 1}</span>
             <span className="txt">
@@ -642,7 +719,7 @@ export default function ImportPage() {
               <input
                 className="input"
                 value={title}
-                onChange={(e) => setTitle(e.target.value)}
+                onChange={(e) => sessionActions.patchImport({ title: e.target.value })}
                 placeholder="例如：2024 年秋季期末试卷"
               />
             </label>
@@ -651,7 +728,7 @@ export default function ImportPage() {
               <input
                 className="input"
                 value={extra}
-                onChange={(e) => setExtra(e.target.value)}
+                onChange={(e) => sessionActions.patchImport({ extra: e.target.value })}
                 placeholder="例如：听力原文放进 answer.reference；每题 2 分"
               />
             </label>
@@ -697,11 +774,14 @@ export default function ImportPage() {
                   className="textarea import-editor"
                   value={text}
                   onChange={(e) => {
-                    setText(e.target.value);
-                    setImportText("");
-                    setPreview(null);
-                    setBatchId(null);
-                    setReviewTab("table");
+                    bumpInputVersion();
+                    sessionActions.patchImport({
+                      text: e.target.value,
+                      importText: "",
+                      preview: null,
+                      batchId: null,
+                      reviewTab: "table",
+                    });
                     setFlashQid(null);
                   }}
                   placeholder="粘贴试卷原文或已清洗的 JSON，也可以把文件拖进来…"
@@ -741,7 +821,12 @@ export default function ImportPage() {
                   <span>{materialCheck.reason}</span>
                 </div>
                 <div className="import-check-actions">
-                  <Button variant="soft" size="sm" aria-expanded={aiOpen} onClick={() => setAiOpen((v) => !v)}>
+                  <Button
+                    variant="soft"
+                    size="sm"
+                    aria-expanded={aiOpen}
+                    onClick={() => sessionActions.updateImport((d) => ({ aiOpen: !d.aiOpen }))}
+                  >
                     {aiOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
                     用外部 AI 转换
                   </Button>
@@ -769,7 +854,14 @@ export default function ImportPage() {
                   <textarea
                     className="textarea import-editor import-editor-short"
                     value={pasteBack}
-                    onChange={(e) => setPasteBack(e.target.value)}
+                    onChange={(e) => {
+                      bumpInputVersion();
+                      sessionActions.patchImport({
+                        pasteBack: e.target.value,
+                        preview: null,
+                        importText: "",
+                      });
+                    }}
                     placeholder="把 AI 返回的 JSON 粘贴到这里…"
                     spellCheck={false}
                   />
@@ -801,7 +893,7 @@ export default function ImportPage() {
                 <input
                   className="input"
                   value={title}
-                  onChange={(e) => setTitle(e.target.value)}
+                  onChange={(e) => sessionActions.patchImport({ title: e.target.value })}
                   placeholder={preview?.title ?? "沿用 JSON 里的 set.title"}
                 />
               </div>
@@ -859,7 +951,7 @@ export default function ImportPage() {
                       role="tab"
                       aria-selected={reviewTab === "table"}
                       data-on={reviewTab === "table"}
-                      onClick={() => setReviewTab("table")}
+                      onClick={() => sessionActions.patchImport({ reviewTab: "table" })}
                     >
                       校验表格
                     </button>
@@ -868,7 +960,7 @@ export default function ImportPage() {
                       role="tab"
                       aria-selected={reviewTab === "paper"}
                       data-on={reviewTab === "paper"}
-                      onClick={() => setReviewTab("paper")}
+                      onClick={() => sessionActions.patchImport({ reviewTab: "paper" })}
                     >
                       原卷预览
                     </button>
@@ -1017,7 +1109,13 @@ export default function ImportPage() {
           <div className="import-success-actions">
             {confirmUndo ? (
               <>
-                <span className="import-tip">撤销会删除这次导入的整份试卷，确定吗？</span>
+                {batchInfo?.title?.trim() ? (
+                  <span className="import-tip">
+                    撤销将删除《{batchInfo.title.trim()}》及本次导入的 {imported} 道题，确定吗？
+                  </span>
+                ) : (
+                  <span className="import-tip">撤销将删除本次导入的 {imported} 道题，确定吗？</span>
+                )}
                 <Button variant="danger" disabled={busy} onClick={() => void undo()}>
                   {busy ? <Loader2 size={15} className="spin" /> : null} 确认撤销
                 </Button>
@@ -1027,10 +1125,10 @@ export default function ImportPage() {
               <>
                 <Button variant="primary" disabled={!batchId || busy} onClick={() => void openImported()}>
                   {busy ? <Loader2 size={15} className="spin" /> : <ChevronRight size={15} />}
-                  打开刚导入的试卷
+                  打开本次试卷
                 </Button>
-                <Button variant="soft" disabled={busy} onClick={startOver}>再导入一份</Button>
-                <Button variant="ghost" onClick={() => setConfirmUndo(true)}>
+                <Button variant="soft" disabled={busy} onClick={startOver}>继续导入</Button>
+                <Button variant="ghost" disabled={busy} onClick={() => void askUndo()}>
                   <RotateCcw size={15} /> 撤销本次导入
                 </Button>
               </>

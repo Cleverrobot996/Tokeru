@@ -109,6 +109,12 @@ export interface AttemptSummary {
   pending_count: number;
   /** 最近一次保存作答的时间；进行中练习用于「继续」入口。 */
   last_saved_at?: string | null;
+  /** 下单时写入的限时分钟数（0 表示不限时）。 */
+  time_limit: number;
+  /** 持久化的倒计时截止时刻（Unix 毫秒，UTC）；不限时为 null。 */
+  timer_deadline_ms: number | null;
+  /** 已作答且被判定为 0 分的题数。 */
+  zero_count: number;
 }
 
 export interface AttemptQuestion extends Question {
@@ -129,6 +135,8 @@ export interface AttemptDetail extends AttemptSummary {
   time_limit: number;
   /** 倒计时截止时刻（Unix 毫秒，UTC）；不限时为 null。 */
   timer_deadline_ms: number | null;
+  /** 本次练习中已经登记过错因的题目。 */
+  registered_mistake_ids: number[];
   set?: SetSummary | null;
 }
 

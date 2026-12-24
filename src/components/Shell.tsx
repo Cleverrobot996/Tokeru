@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { Clock3, Home, Library, NotebookPen, Settings2, Upload } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { Toaster } from "sonner";
+import { Toaster, toast } from "sonner";
 import { TokeroMark } from "./Logo";
 import { ThemeMenu } from "./ThemeMenu";
+import { Button, Modal } from "./ui";
+import { useSessionState } from "../lib/session";
 
 /* 侧栏：默认 108px（图标在上、文字在下）；点开关完全收起（0px），内容铺满窗口。状态写进 localStorage。 */
 const RAIL_KEY = "tokero:rail-collapsed";
@@ -63,6 +65,17 @@ function isExamRoute(pathname: string) {
   return pathname === "/exam" || pathname.startsWith("/exam/");
 }
 
+function inTauriRuntime() {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+type CloseGuardDraft = { step: number; text: string; pasteBack: string };
+
+/** 材料页还有原文或 AI 回贴稿，且尚未导入完成（step 2）。 */
+function hasUnfinishedImport(draft: CloseGuardDraft) {
+  return draft.step !== 2 && (draft.text.trim().length > 0 || draft.pasteBack.trim().length > 0);
+}
+
 export default function Shell() {
   const [railOpen, setRailOpen] = useState(readRailOpen);
   const railToggleRef = useRef<HTMLButtonElement | null>(null);
@@ -71,6 +84,13 @@ export default function Shell() {
   const location = useLocation();
   const [scrolled, setScrolled] = useState(false);
   const examMode = isExamRoute(location.pathname);
+  const session = useSessionState();
+  const importDraft = session.importDraft;
+  const [closeAsk, setCloseAsk] = useState(false);
+  const [closing, setClosing] = useState(false);
+  /* 关闭监听只注册一次，用 ref 读取最新的路由模式与导入草稿。 */
+  const closeGuardRef = useRef({ examMode, draft: importDraft });
+  closeGuardRef.current = { examMode, draft: importDraft };
 
   useEffect(() => {
     try {
@@ -96,9 +116,70 @@ export default function Shell() {
     return () => window.removeEventListener("scroll", onScroll);
   }, [examMode]);
 
+  useEffect(() => {
+    if (examMode) setCloseAsk(false);
+  }, [examMode]);
+
+  // 桌面端：材料页有未完成导入时拦截关窗，先问「保留窗口继续编辑 / 放弃并关闭」，不自动保存草稿。
+  useEffect(() => {
+    if (!inTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void (async () => {
+      try {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        const win = getCurrentWindow();
+        const off = await win.onCloseRequested((event) => {
+          const latest = closeGuardRef.current;
+          if (latest.examMode) {
+            // 考试页自己监听关闭请求并负责保存；这里也必须阻止 Tauri 的默认销毁，避免抢在保存前关窗。
+            event.preventDefault();
+            return;
+          }
+          if (!hasUnfinishedImport(latest.draft)) return;
+          event.preventDefault();
+          setCloseAsk(true);
+        });
+        if (disposed) off();
+        else unlisten = off;
+      } catch {
+        /* 浏览器预览或权限不可用时不拦截窗口。 */
+      }
+    })();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // 浏览器模式无法拦截关窗，只能用原生离开确认保护未完成导入（桌面端由上面的关窗监听负责）。
+  useEffect(() => {
+    if (inTauriRuntime() || examMode || !hasUnfinishedImport(importDraft)) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [examMode, importDraft]);
+
+  async function discardAndClose() {
+    if (closing) return;
+    setClosing(true);
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      await getCurrentWindow().destroy();
+      setCloseAsk(false);
+    } catch (e) {
+      toast.error("关闭窗口失败：" + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setClosing(false);
+    }
+  }
+
   return (
-    <div className="shell" data-rail={railOpen ? "open" : "closed"}>
-      <aside className="rail" id="rail" aria-label="主导航" aria-hidden={!railOpen}>
+    <div className={examMode ? "shell shell-exam" : "shell"} data-rail={railOpen ? "open" : "closed"}>
+      {!examMode && <aside className="rail" id="rail" aria-label="主导航" aria-hidden={!railOpen}>
         <div className="rail-head">
           <button
             type="button"
@@ -143,7 +224,7 @@ export default function Shell() {
             </div>
           ))}
         </nav>
-      </aside>
+      </aside>}
 
       <div className="main">
         {!examMode && (
@@ -171,7 +252,34 @@ export default function Shell() {
         )}
         <Outlet />
       </div>
-      <Toaster position="bottom-right" richColors closeButton />
+      {/* 通知整体抬高到底部操作栏之上，避免遮住题库、复练、结果与记录页的底栏按钮。 */}
+      <Toaster
+        position="bottom-right"
+        richColors
+        closeButton
+        offset={{ bottom: 96, right: 20 }}
+        mobileOffset={{ bottom: 136, right: 16 }}
+      />
+      <Modal
+        open={closeAsk}
+        onClose={() => {
+          if (!closing) setCloseAsk(false);
+        }}
+        title="导入还没完成"
+        width={460}
+      >
+        <p style={{ margin: "0 0 18px", color: "var(--text-2)", lineHeight: 1.75 }}>
+          材料页还有未完成的导入草稿（原文或 AI 回贴稿）。现在关闭会丢失这些内容，且不会自动保存。
+        </p>
+        <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <Button variant="ghost" disabled={closing} onClick={() => setCloseAsk(false)} data-autofocus>
+            保留窗口继续编辑
+          </Button>
+          <Button variant="danger" disabled={closing} onClick={() => void discardAndClose()}>
+            {closing ? "正在关闭…" : "放弃并关闭"}
+          </Button>
+        </div>
+      </Modal>
     </div>
   );
 }

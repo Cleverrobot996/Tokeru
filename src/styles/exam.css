@@ -1060,3 +1060,148 @@ body.exam-dragging .exam-handle::after {
     transform: none;
   }
 }
+/* ---------- 交互重构补充：固定保存状态、错误、抽屉与交卷检查 ---------- */
+.exam-back.btn {
+  width: auto;
+  height: 34px;
+  min-height: 0;
+  padding: 0 10px;
+  gap: 4px;
+  font-size: 12.5px;
+  flex: 0 0 auto;
+}
+.exam-save-status {
+  flex: 0 0 auto;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.exam-save-status[data-state="dirty"] { color: var(--warn); background: var(--warn-soft); }
+.exam-save-status[data-state="saving"] { color: var(--accent-strong); background: var(--accent-soft); }
+.exam-save-status[data-state="saved"] { color: var(--ok); background: var(--ok-soft); }
+.exam-save-status[data-state="error"] { color: var(--bad); background: var(--bad-soft); }
+.exam-error-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 9px 20px;
+  border-bottom: 1px solid color-mix(in srgb, var(--bad) 34%, var(--line));
+  background: color-mix(in srgb, var(--bad-soft) 74%, var(--surface));
+  color: var(--text);
+  z-index: 5;
+}
+.exam-error-banner > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.exam-error-banner b { font-size: 12.5px; font-weight: 700; }
+.exam-error-banner span { color: var(--text-2); font-size: 12px; line-height: 1.5; }
+.exam-error-banner .btn { flex: none; }
+.exam-confirm-group {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 8px 0;
+}
+.exam-confirm-label {
+  flex: 0 0 auto;
+  padding-top: 3px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.exam-confirm-nums {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  max-height: 132px;
+  overflow-y: auto;
+}
+.exam-confirm-num {
+  min-width: 30px;
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.exam-confirm-num:hover { border-color: var(--accent); color: var(--accent-strong); }
+.exam-confirm-num.is-missing { border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); background: var(--warn-soft); color: var(--warn); }
+.exam-confirm-num.is-marked { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--accent-strong); }
+.exam-confirm-note {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.55;
+}
+.exam-confirm-actions {
+  flex-wrap: wrap;
+  align-items: center;
+}
+.exam-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: rgba(10, 8, 6, 0.42);
+  backdrop-filter: blur(3px);
+}
+.exam-drawer {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  z-index: 71;
+  display: flex;
+  flex-direction: column;
+  max-width: 94vw;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
+}
+.exam-drawer-left { left: 0; width: min(330px, 88vw); border-radius: 0 var(--radius-group) var(--radius-group) 0; }
+.exam-drawer-right { right: 0; width: min(430px, 92vw); border-radius: var(--radius-group) 0 0 var(--radius-group); }
+.exam-drawer-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.exam-drawer-bar b { font-size: 13px; font-weight: 700; }
+.exam-drawer-bar .icon-btn { width: 32px; height: 32px; }
+.exam-drawer .exam-side-head { display: none; }
+.exam-drawer .progress-track { margin-top: 12px; }
+.exam-jumps {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 4px;
+  padding: 0 12px 8px;
+}
+.exam-jumps .btn { flex: 1 1 0; min-height: 28px; padding: 0 6px; font-size: 11.5px; }
+.exam-drawer .exam-side-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 8px 14px 24px; }
+.exam-drawer .prog-legend { flex: 0 0 auto; }
+.exam-drawer .progress-track { flex: 0 0 auto; }
+@media (max-width: 900px) {
+  .exam-head { flex-wrap: wrap; }
+  .exam-head .acts { flex-wrap: wrap; justify-content: flex-end; }
+  .exam-head-text { flex: 1 1 100px; }
+  .exam-head h1 { max-width: 58vw; }
+  .exam-error-banner { align-items: flex-start; padding: 9px 12px; }
+}

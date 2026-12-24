@@ -1360,3 +1360,181 @@
   .bk-brow { grid-template-columns: auto minmax(0, 1fr) auto 18px; }
   .bk-brow .chip { display: none; }
 }
+
+/* ---------- 选题篮：排序、计时与开练 ---------- */
+.bk-basket-order {
+  display: inline-flex;
+  align-self: flex-start;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-2);
+}
+.bk-basket-order button {
+  min-height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.bk-basket-order button[data-on="true"] {
+  background: var(--surface);
+  color: var(--accent-strong);
+  box-shadow: var(--shadow-sm);
+}
+.bk-timing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 2px;
+}
+.bk-timer {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.bk-timer .select {
+  width: auto;
+  min-width: 96px;
+  min-height: 32px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  border-radius: 9px;
+}
+.bk-timer-custom {
+  width: 82px;
+  min-height: 32px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  border-radius: 9px;
+}
+.bk-timer-custom[aria-invalid="true"] { border-color: var(--bad); }
+.bk-timer-error {
+  flex-basis: 100%;
+  color: var(--bad);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.45;
+}
+.bk-start-error {
+  color: var(--bad);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.bk-start-hint { color: var(--text-3); font-size: 11px; line-height: 1.45; }
+
+/* ---------- 底部固定开练栏（选题篮收起或窄屏时显示） ---------- */
+.bk-bottombar {
+  display: none;
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  z-index: 40;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  width: min(calc(100vw - 32px), 720px);
+  padding: 10px 14px 10px 18px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-group);
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-md);
+  transform: translateX(-50%);
+}
+.bank-page[data-basket="closed"] .bk-bottombar { display: flex; }
+.bk-bottombar-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  margin-right: auto;
+}
+.bk-bottombar-info b {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.bk-bottombar-info span { color: var(--text-3); font-size: 11px; }
+.bk-bottombar-acts { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.bk-bottombar-error {
+  flex-basis: 100%;
+  color: var(--bad);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.bk-bottombar-hint { flex-basis: 100%; color: var(--text-3); font-size: 11px; line-height: 1.45; }
+.bank-page[data-has-selection="true"] { padding-bottom: 120px; }
+@media (min-width: 1181px) {
+  .bank-page[data-basket="open"][data-has-selection="true"] { padding-bottom: 64px; }
+}
+@media (max-width: 1180px) {
+  .bk-bottombar { display: flex; }
+}
+@media (max-width: 520px) {
+  .bank-page[data-has-selection="true"] { padding-bottom: 140px; }
+  .bk-bottombar { padding: 10px 12px; gap: 8px; }
+  .bk-bottombar-info { flex: 1 1 100%; }
+  .bk-bottombar-acts { width: 100%; margin-left: 0; }
+  .bk-bottombar-acts .btn { flex: 1; }
+}
+
+/* ---------- 试卷卡：更多菜单入口、只读文件夹徽标与草稿摘要 ---------- */
+.bk-menu { max-height: min(420px, calc(100vh - 24px)); }
+.bk-set-top .bk-more {
+  margin-left: 0;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.bk-set-top .bk-more:hover { border-color: var(--line-strong); }
+.bk-folder-badge.bk-folder-static { cursor: default; }
+.bk-folder-badge.bk-folder-static:hover { border-color: var(--line); color: var(--text-2); }
+.bk-draft-info {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 100%;
+  margin-right: 0;
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.35;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.bk-draft-info span { overflow: hidden; text-overflow: ellipsis; }
+.bk-set-foot { flex-wrap: wrap; row-gap: 4px; }
+.bk-set-foot .btn { flex: none; white-space: nowrap; }
+.bk-set-card[data-draft="true"] { gap: 5px; }
+
+/* ---------- 失效选题提示 ---------- */
+.bk-missing { display: flex; flex-direction: column; gap: 12px; }
+.bk-missing-list {
+  margin: 0;
+  padding: 8px 12px 8px 28px;
+  max-height: 180px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.7;
+}

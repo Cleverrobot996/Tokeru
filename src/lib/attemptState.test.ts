@@ -23,7 +23,7 @@ describe("answerState", () => {
 
   it("区分满分、自动判错与自评零分", () => {
     expect(answerState(q({ answer_raw: "A", is_correct: 1, graded_by: "auto" })).label).toBe("满分");
-    expect(answerState(q({ answer_raw: "B", is_correct: 0, graded_by: "wrong" })).label).toBe("错误");
+    expect(answerState(q({ answer_raw: "B", is_correct: 0, graded_by: "wrong" })).label).toBe("已评零分");
     expect(answerState(q({ answer_raw: "作答", is_correct: 0, graded_by: "self" })).label).toBe("已评零分");
   });
 

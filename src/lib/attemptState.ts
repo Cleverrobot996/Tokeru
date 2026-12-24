@@ -17,7 +17,7 @@ export function answerState(q: StateSource): AnswerState {
   if (q.graded_by === "pending" || q.is_correct == null) return { key: "pending", label: "待评", tone: "warn" };
   if (q.is_correct < 0) return { key: "partial", label: "部分得分", tone: "warn" };
   if (q.is_correct === 1) return { key: "full", label: "满分", tone: "ok" };
-  return { key: "zero", label: q.graded_by === "auto" || q.graded_by === "wrong" ? "错误" : "已评零分", tone: "bad" };
+  return { key: "zero", label: "已评零分", tone: "bad" };
 }
 
 export function isPendingAnswer(q: StateSource): boolean {

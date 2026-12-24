@@ -3,5 +3,11 @@
   "identifier": "default",
   "description": "Tokeru 默认权限",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:default", "opener:default"]
+  "permissions": [
+    "core:default",
+    "core:window:allow-close",
+    "core:window:allow-destroy",
+    "dialog:default",
+    "opener:default"
+  ]
 }

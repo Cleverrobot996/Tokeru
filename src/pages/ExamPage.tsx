@@ -5,7 +5,7 @@ import type {
   PointerEvent as ReactPointerEvent,
   ReactNode,
 } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useBlocker, useLocation, useNavigate, useParams } from "react-router-dom";
 import {
   ChevronLeft,
   Clock3,
@@ -20,7 +20,8 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "../lib/api";
+import { useQueryClient } from "@tanstack/react-query";
+import { api, isTauri } from "../lib/api";
 import { qtypeLabel } from "../lib/labels";
 import type { AttemptDetail, AttemptQuestion, Material, Question, Section } from "../lib/types";
 import { Button, Modal } from "../components/ui";
@@ -30,6 +31,9 @@ import { ThemeMenu } from "../components/ThemeMenu";
 import { loadPaperStyle, paperCssVars, savePaperStyle, type PaperStyle } from "../lib/paper";
 import { startAutoSubmitLoop, type AutoSubmitProgress } from "../lib/autoSubmit";
 import { isValidCustomMinutes, isValidTimerLimit, MAX_TIMER_MINUTES } from "../lib/timer";
+import { formatDeadline } from "../lib/attemptView";
+import { clearSubmitPending, markSubmitPending, readAttemptPosition, writeAttemptPosition } from "../lib/attemptPosition";
+import { markRecordQueriesStale, syncAttemptQueries } from "../lib/querySync";
 
 const LAYOUT_KEY = "tokero.exam.layout.v1";
 const LEFT_MIN = 176;
@@ -40,7 +44,7 @@ const PAPER_MIN = 340;
 const HANDLE = 6;
 
 type Layout = { left: number; right: number; showLeft: boolean; showRight: boolean };
-type SaveState = "idle" | "saving" | "saved" | "error";
+type SaveState = "dirty" | "saving" | "saved" | "error";
 type Side = "left" | "right";
 
 const DEFAULT_LAYOUT: Layout = { left: 240, right: 340, showLeft: true, showRight: true };
@@ -48,6 +52,7 @@ const DEFAULT_PRESETS = [30, 60, 90, 130];
 
 export default function ExamPage() {
   const nav = useNavigate();
+  const loc = useLocation();
   const { setId, attemptId: directId } = useParams();
   const [attemptId, setAttemptId] = useState<number | null>(directId ? Number(directId) : null);
   const [error, setError] = useState<string | null>(null);
@@ -77,10 +82,10 @@ export default function ExamPage() {
       })
       .then((id) => {
         setAttemptId(id);
-        nav("/exam/" + id, { replace: true });
+        nav("/exam/" + id, { replace: true, state: loc.state });
       })
       .catch((e) => setError(String(e)));
-  }, [setId, directId, nav]);
+  }, [setId, directId, nav, loc.state]);
 
   if (error) {
     return (
@@ -101,6 +106,10 @@ export default function ExamPage() {
 
 function Workspace({ attemptId }: { attemptId: number }) {
   const nav = useNavigate();
+  const qc = useQueryClient();
+  const location = useLocation();
+  const entryFrom = (location.state as { from?: unknown } | null)?.from;
+  const exitTarget = typeof entryFrom === "string" && entryFrom.startsWith("/") ? entryFrom : "/";
   const marksKey = "tokero.exam.marks." + attemptId;
   const [attempt, setAttempt] = useState<AttemptDetail | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -111,12 +120,33 @@ function Workspace({ attemptId }: { attemptId: number }) {
   const saveTimer = useRef<number | null>(null);
   const flushChain = useRef<Promise<boolean>>(Promise.resolve(true));
   const versionSeq = useRef(0);
-  const [saveState, setSaveState] = useState<SaveState>("idle");
+  const [saveState, setSaveState] = useState<SaveState>("saved");
+  const [failedSaveIds, setFailedSaveIds] = useState<number[]>([]);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [leaving, setLeaving] = useState(false);
+  const leavingRef = useRef(false);
+  const allowLeaveRef = useRef(false);
+  const retryExitRef = useRef<string | null>(null);
+  const [exitTimedIntent, setExitTimedIntent] = useState<"leave" | "close" | null>(null);
+  const closingRef = useRef(false);
+  const [closePending, setClosePending] = useState(false);
   const [audioSrc, setAudioSrc] = useState("");
   const [audioBroken, setAudioBroken] = useState(false);
   const [layout, setLayout] = useState<Layout>(loadLayout);
+  const [manualLayout, setManualLayout] = useState(false);
+  const [bodyWidth, setBodyWidth] = useState(() => (typeof window !== "undefined" ? window.innerWidth : 1366));
+  const [drawer, setDrawer] = useState<Side | null>(null);
   const [marks, setMarks] = useState<Set<number>>(() => loadMarks(marksKey));
   const [currentId, setCurrentId] = useState<number | null>(null);
+  const currentIdRef = useRef<number | null>(null);
+  currentIdRef.current = currentId;
+  const restoringRef = useRef(true);
+  const [positionReady, setPositionReady] = useState(false);
+  const narrow = bodyWidth < 960;
+  const autoShowLeft = bodyWidth >= 1200;
+  const autoShowRight = bodyWidth >= 960;
+  const effectiveShowLeft = !narrow && (manualLayout ? layout.showLeft : autoShowLeft);
+  const effectiveShowRight = !narrow && (manualLayout ? layout.showRight : autoShowRight);
   const [paperFlash, setPaperFlash] = useState<number | null>(null);
   const [sheetFlash, setSheetFlash] = useState<number | null>(null);
   const paperFlashTimer = useRef<number | null>(null);
@@ -125,6 +155,8 @@ function Workspace({ attemptId }: { attemptId: number }) {
   const submittingRef = useRef(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [deadlineMs, setDeadlineMs] = useState<number | null>(null);
+  const deadlineMsRef = useRef<number | null>(null);
+  deadlineMsRef.current = deadlineMs;
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   // 到期后的自动交卷进度：一次失败不会结束循环，失败时会自动退避重试并锁定作答。
   const [autoInfo, setAutoInfo] = useState<AutoSubmitProgress>({ phase: "waiting", failures: 0, retryInMs: null });
@@ -137,6 +169,10 @@ function Workspace({ attemptId }: { attemptId: number }) {
   const timerWrap = useRef<HTMLDivElement | null>(null);
   const paperWrap = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const drawerRestoreRef = useRef<HTMLElement | null>(null);
+  // 从交卷确认点「去补答」时，目标输入框优先于抽屉默认的关闭按钮聚焦。
+  const answerFocusRef = useRef<number | null>(null);
   const paperScrollRef = useRef<HTMLDivElement | null>(null);
   const spyTarget = useRef<number | null>(null);
 
@@ -210,7 +246,7 @@ function Workspace({ attemptId }: { attemptId: number }) {
         saveTimer.current = null;
       }
       const run = async (): Promise<boolean> => {
-        if (!silent) setSaveState("saving");
+        setSaveState("saving");
         while (pending.current.size) {
           const batch = Array.from(pending.current.entries());
           pending.current.clear();
@@ -222,49 +258,116 @@ function Workspace({ attemptId }: { attemptId: number }) {
               const newer = pending.current.get(qid);
               if (!newer || newer.version < entry.version) pending.current.set(qid, entry);
             }
-            if (!silent) {
-              setSaveState("error");
-              toast.error("答案保存失败，请检查桌面服务");
-            }
+            setFailedSaveIds(Array.from(pending.current.keys()));
+            setSaveState("error");
+            if (!silent) toast.error("答案保存失败，作答保留在此页");
             return false;
           }
         }
-        if (!silent) {
-          setSaveState("saved");
-          window.setTimeout(() => setSaveState((s) => (s === "saved" ? "idle" : s)), 1800);
-        }
+        setFailedSaveIds([]);
+        setSaveState("saved");
+        markRecordQueriesStale(qc);
         return true;
       };
       const next = flushChain.current.catch(() => false).then(run);
       flushChain.current = next;
       return next;
     },
-    [attemptId],
+    [attemptId, qc],
   );
 
   const doSubmit = useCallback(async (quiet = false): Promise<boolean> => {
-    if (submittingRef.current) return false;
+    if (submittingRef.current || leavingRef.current) return false;
     submittingRef.current = true;
     setSubmitting(true);
     const saved = await flushSaves(true);
     if (!saved) {
       submittingRef.current = false;
       setSubmitting(false);
+      if (!quiet) setSubmitError("还有答案未保存，交卷已取消。请先重试保存。");
       if (!quiet) toast.error("还有答案未保存，已取消交卷");
       return false;
     }
     try {
       await api.submitAttempt(attemptId);
+      clearSubmitPending(attemptId);
+      setSubmitError(null);
+      allowLeaveRef.current = true;
+      await syncAttemptQueries(qc, attemptId);
       toast.success("已交卷");
-      nav("/attempts/" + attemptId, { replace: true });
+      nav("/attempts/" + attemptId, { replace: true, state: { from: exitTarget } });
       return true;
     } catch (e) {
       submittingRef.current = false;
       setSubmitting(false);
+      markSubmitPending(attemptId);
+      if (!quiet) setSubmitError("交卷未成功，作答已保留。");
       if (!quiet) toast.error("交卷失败：" + String(e));
       return false;
     }
-  }, [attemptId, flushSaves, nav]);
+  }, [attemptId, exitTarget, flushSaves, nav, qc]);
+
+  // 数据路由器可在离开前拦截后退、侧栏或其他应用内跳转，先完成保存再放行。
+  const blocker = useBlocker(
+    useCallback(
+      ({ currentLocation, nextLocation }: { currentLocation: { pathname: string }; nextLocation: { pathname: string } }) =>
+        !allowLeaveRef.current && nextLocation.pathname !== currentLocation.pathname,
+      [],
+    ),
+  );
+
+  const leaveViaBlocker = useCallback(async () => {
+    if (blocker.state !== "blocked" || leavingRef.current) return;
+    leavingRef.current = true;
+    setLeaving(true);
+    retryExitRef.current = null;
+    const ok = await flushSaves(false);
+    if (!ok) {
+      leavingRef.current = false;
+      setLeaving(false);
+      retryExitRef.current = "__blocked__";
+      return;
+    }
+    await syncAttemptQueries(qc, attemptId);
+    leavingRef.current = false;
+    setLeaving(false);
+    allowLeaveRef.current = true;
+    blocker.proceed();
+  }, [attemptId, blocker, flushSaves, qc]);
+
+  const performExit = useCallback(async (dest: string) => {
+    if (leavingRef.current) return;
+    leavingRef.current = true;
+    setLeaving(true);
+    retryExitRef.current = null;
+    const ok = await flushSaves(false);
+    if (!ok) {
+      leavingRef.current = false;
+      setLeaving(false);
+      retryExitRef.current = dest;
+      return;
+    }
+    await syncAttemptQueries(qc, attemptId);
+    leavingRef.current = false;
+    setLeaving(false);
+    allowLeaveRef.current = true;
+    nav(dest, { replace: true });
+  }, [attemptId, flushSaves, nav, qc]);
+
+  useEffect(() => {
+    if (blocker.state !== "blocked") return;
+    if (timeUpRef.current) {
+      blocker.reset();
+      toast.message("倒计时已结束，正在自动交卷；交卷成功后再离开。");
+      return;
+    }
+    if (deadlineMsRef.current != null && deadlineMsRef.current > Date.now()) {
+      setExitTimedIntent("leave");
+      return;
+    }
+    void leaveViaBlocker();
+    // 只在进入 blocked 状态时启动一次；保存失败后保持拦截，由页面上的「重试保存」显式重试，避免循环。
+  }, [blocker.state]);
 
   useEffect(() => {
     let alive = true;
@@ -277,7 +380,9 @@ function Workspace({ attemptId }: { attemptId: number }) {
       .then((a) => {
         if (!alive) return;
         if (a.status === "submitted") {
-          nav("/attempts/" + attemptId, { replace: true });
+          clearSubmitPending(attemptId);
+          allowLeaveRef.current = true;
+          nav("/attempts/" + attemptId, { replace: true, state: { from: exitTarget } });
           return;
         }
         const init: Record<number, string> = {};
@@ -287,10 +392,16 @@ function Workspace({ attemptId }: { attemptId: number }) {
         versionSeq.current = Date.now() * 1000;
         setAnswers(init);
         setAttempt(a);
+        setSaveState("saved");
+        setFailedSaveIds([]);
+        setSubmitError(null);
         setDeadlineMs(a.timer_deadline_ms ?? null);
         setNowMs(Date.now());
-        const ordered = [...a.questions].sort((x, y) => x.number - y.number);
-        setCurrentId(ordered[0] ? ordered[0].id : null);
+        const savedPos = readAttemptPosition(a.id, a.started_at);
+        const savedQuestion = savedPos ? a.questions.find((q) => q.id === savedPos.questionId) : undefined;
+        const ordered = [...a.questions].sort((x, y) => x.number - y.number || x.position - y.position);
+        const firstUnanswered = ordered.find((q) => !(init[q.id] ?? "").trim());
+        setCurrentId(savedQuestion?.id ?? firstUnanswered?.id ?? ordered[0]?.id ?? null);
       })
       .catch((e) => {
         if (alive) setLoadError(String(e));
@@ -364,16 +475,94 @@ function Workspace({ attemptId }: { attemptId: number }) {
   }, [marks, marksKey]);
 
   useEffect(() => {
+    if (!attempt) return;
+    let cancelled = false;
+    restoringRef.current = true;
+    setPositionReady(false);
+    const restore = () => {
+      if (cancelled) return;
+      const root = paperScrollRef.current;
+      const ordered = [...attempt.questions].sort((x, y) => x.number - y.number || x.position - y.position);
+      const saved = readAttemptPosition(attempt.id, attempt.started_at);
+      const savedQuestion = saved ? attempt.questions.find((q) => q.id === saved.questionId) : undefined;
+      const firstUnanswered = ordered.find((q) => !(answersRef.current[q.id] ?? "").trim());
+      const target = savedQuestion ?? firstUnanswered ?? ordered[0];
+      if (!target) {
+        window.requestAnimationFrame(() => {
+          if (cancelled) return;
+          restoringRef.current = false;
+          setPositionReady(true);
+        });
+        return;
+      }
+      setCurrentId((prev) => (prev === target.id ? prev : target.id));
+      window.requestAnimationFrame(() => {
+        if (cancelled) return;
+        if (root) {
+          const card = document.getElementById("paper-q-" + target.id);
+          if (card) {
+            const rootRect = root.getBoundingClientRect();
+            const cardRect = card.getBoundingClientRect();
+            const top = root.scrollTop + (cardRect.top - rootRect.top);
+            const line = Math.min(170, root.clientHeight * 0.32);
+            const ratio = savedQuestion && saved ? saved.ratio : 0;
+            root.scrollTop = Math.max(0, top + ratio * cardRect.height - line);
+          }
+        }
+        window.requestAnimationFrame(() => {
+          if (cancelled) return;
+          restoringRef.current = false;
+          setPositionReady(true);
+        });
+      });
+    };
+    // 等字体与原卷布局稳定后再恢复；字体接口不可用时最多等 180ms，不让定位无限挂起。
+    let waitTimer = 0;
+    const fontsReady = typeof document !== "undefined" && "fonts" in document ? document.fonts.ready : Promise.resolve();
+    Promise.race([fontsReady, new Promise<void>((resolve) => { waitTimer = window.setTimeout(resolve, 180); })])
+      .then(restore)
+      .catch(restore);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(waitTimer);
+    };
+  }, [attempt]);
+
+  function persistPosition(qid: number | null) {
+    if (!attempt || qid == null || restoringRef.current) return;
+    const q = attempt.questions.find((x) => x.id === qid);
+    if (!q) return;
     const root = paperScrollRef.current;
-    if (!root || !attempt) return;
+    const card = document.getElementById("paper-q-" + qid);
+    let ratio = 0;
+    if (root && card) {
+      const rootRect = root.getBoundingClientRect();
+      const cardRect = card.getBoundingClientRect();
+      const top = root.scrollTop + (cardRect.top - rootRect.top);
+      const line = Math.min(170, root.clientHeight * 0.32);
+      if (cardRect.height > 0) ratio = (root.scrollTop + line - top) / cardRect.height;
+    }
+    writeAttemptPosition(attempt, { questionId: qid, questionNumber: q.number, ratio });
+  }
+
+  useEffect(() => {
+    if (!attempt || !positionReady || currentId == null || restoringRef.current) return;
+    const t = window.setTimeout(() => persistPosition(currentId), 160);
+    return () => window.clearTimeout(t);
+  }, [attempt, currentId, positionReady]);
+
+  useEffect(() => {
+    const root = paperScrollRef.current;
+    if (!root || !attempt || !positionReady) return;
     let frame = 0;
+    let settleTimer = 0;
     const compute = () => {
       frame = 0;
       if (spyTarget.current != null) return;
       const cards = root.querySelectorAll<HTMLElement>("[data-paper-q]");
       if (!cards.length) return;
       const list = Array.from(cards);
-      const atBottom = root.scrollTop + root.clientHeight >= root.scrollHeight - 6;
+      const atBottom = root.scrollHeight > root.clientHeight + 6 && root.scrollTop + root.clientHeight >= root.scrollHeight - 6;
       const line = root.getBoundingClientRect().top + Math.min(170, root.clientHeight * 0.32);
       let best: HTMLElement | null = null;
       if (atBottom) best = list[list.length - 1];
@@ -393,16 +582,25 @@ function Workspace({ attemptId }: { attemptId: number }) {
     const onScroll = () => {
       if (frame) return;
       frame = window.requestAnimationFrame(compute);
+      window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(() => {
+        const held = spyTarget.current;
+        if (held == null) return;
+        spyTarget.current = null;
+        setCurrentId((prev) => (prev === held ? prev : held));
+        persistPosition(held);
+      }, 200);
     };
     const onScrollEnd = () => {
+      window.clearTimeout(settleTimer);
       const held = spyTarget.current;
       spyTarget.current = null;
       if (held != null) setCurrentId((prev) => (prev === held ? prev : held));
+      persistPosition(held ?? currentIdRef.current);
     };
     const release = () => {
       spyTarget.current = null;
     };
-    compute();
     root.addEventListener("scroll", onScroll, { passive: true });
     root.addEventListener("scrollend", onScrollEnd);
     root.addEventListener("wheel", release, { passive: true });
@@ -417,8 +615,9 @@ function Workspace({ attemptId }: { attemptId: number }) {
       root.removeEventListener("touchstart", release);
       window.removeEventListener("resize", onScroll);
       if (frame) window.cancelAnimationFrame(frame);
+      window.clearTimeout(settleTimer);
     };
-  }, [attempt]);
+  }, [attempt, positionReady]);
 
   /* 剩余时间按持久化的截止时刻与真实时钟计算，不靠回调次数递减：页面节流、休眠或重启后依然准确。 */
   const remaining = deadlineMs == null ? null : Math.max(0, Math.ceil((deadlineMs - nowMs) / 1000));
@@ -447,6 +646,7 @@ function Workspace({ attemptId }: { attemptId: number }) {
     if (!expired) return;
     setConfirmOpen(false);
     setTimerOpen(false);
+    setExitTimedIntent(null);
     let failureNotified = false;
     return startAutoSubmitLoop({
       run: () => doSubmit(true),
@@ -498,14 +698,126 @@ function Workspace({ attemptId }: { attemptId: number }) {
         window.clearTimeout(saveTimer.current);
         saveTimer.current = null;
       }
-      // 离开页面时走同一条串行队列把待发与在途保存全部刷完；失败会明确提示，不再静默丢弃。
-      void flushSaves(false);
     };
-  }, [attemptId, flushSaves]);
+  }, [attemptId]);
+
+  useEffect(() => {
+    if (!narrow) setDrawer(null);
+  }, [narrow]);
+
+  // 一旦进入离开/交卷保护，收起可改计时或再次发起提交的浮层。
+  useEffect(() => {
+    if (!leaving) return;
+    setTimerOpen(false);
+    setPaperOpen(false);
+    setConfirmOpen(false);
+  }, [leaving]);
+
+  // 窄窗抽屉按弹窗管理：打开时聚焦内部、Tab 不穿透、Esc 只收起抽屉并归还未关闭前的焦点。
+  useEffect(() => {
+    if (!drawer || !narrow) return;
+    const root = drawerRef.current;
+    if (!root) return;
+    drawerRestoreRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // 在下一帧到来前先记下：本次抽屉是由「去补答」打开的，目标输入框会接管焦点。
+    const skipDefaultFocus = answerFocusRef.current != null;
+    const frame = window.requestAnimationFrame(() => {
+      if (document.querySelector(".modal")) return;
+      if (skipDefaultFocus) return;
+      root.querySelector<HTMLElement>(".exam-drawer-bar button")?.focus();
+    });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || document.querySelector(".modal")) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setDrawer(null);
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const items = Array.from(
+        root.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => el.getAttribute("aria-hidden") !== "true" && !el.hasAttribute("hidden"));
+      if (!items.length) {
+        e.preventDefault();
+        root.focus();
+        return;
+      }
+      const idx = items.indexOf(document.activeElement as HTMLElement);
+      if (e.shiftKey) {
+        if (idx <= 0) {
+          e.preventDefault();
+          items[items.length - 1].focus();
+        }
+      } else if (idx < 0 || idx === items.length - 1) {
+        e.preventDefault();
+        items[0].focus();
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      document.removeEventListener("keydown", onKey, true);
+      const previous = drawerRestoreRef.current;
+      if (previous?.isConnected) window.requestAnimationFrame(() => previous.focus());
+    };
+  }, [drawer, narrow]);
+
+  // 浏览器刷新/关闭无法等待异步写盘，只能在仍有未保存内容时交给浏览器原生离开确认。
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (pending.current.size > 0 || saveState !== "saved" || saveTimer.current != null) {
+        void flushSaves(true);
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [flushSaves, saveState]);
+
+  // 桌面端在窗口关闭请求阶段拦截：先按同一队列写完，失败保持窗口打开并持续提示。
+  useEffect(() => {
+    if (!isTauri) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void (async () => {
+      try {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        const win = getCurrentWindow();
+        const off = await win.onCloseRequested((event) => {
+          event.preventDefault();
+          if (closingRef.current || leavingRef.current) return;
+          if (timeUpRef.current) {
+            toast.message("倒计时已结束，交卷完成后才能关闭窗口。");
+            return;
+          }
+          // 与「保存并退出」及后退共用同一份限时离开提示；确认后再执行保存关窗。
+          if (deadlineMsRef.current != null && deadlineMsRef.current > Date.now()) {
+            setExitTimedIntent("close");
+            return;
+          }
+          void closeDesktopWindow();
+        });
+        if (disposed) off();
+        else unlisten = off;
+      } catch {
+        /* 浏览器预览或权限不可用时不拦截窗口。 */
+      }
+    })();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+    // closeDesktopWindow 只通过 ref/稳定 setter 操作当前窗口；此处不为每次输入重注册关窗监听。
+  }, []);
 
   useEffect(() => {
     const onResize = () => {
       const cw = bodyRef.current?.clientWidth ?? window.innerWidth;
+      setBodyWidth(cw);
       setLayout((p) => {
         let l = clamp(p.left, LEFT_MIN, LEFT_MAX);
         let r = clamp(p.right, RIGHT_MIN, RIGHT_MAX);
@@ -530,10 +842,12 @@ function Workspace({ attemptId }: { attemptId: number }) {
 
   function update(qid: number, raw: string) {
     // 到点即锁定作答；即使自动交卷暂时失败，也不能借故障继续改答案。
-    if (submittingRef.current || timeUpRef.current) return;
+    // 离开请求一旦开始就同步锁住输入：离开成功前若再接受编辑，新内容会落在已清空的队列之外。
+    if (submittingRef.current || timeUpRef.current || leavingRef.current) return;
     const next = { ...answersRef.current, [qid]: raw };
     answersRef.current = next;
     setAnswers(next);
+    setSaveState("dirty");
     // 版本号跨刷新保持单调：以毫秒时间戳为基数，每次作答更新递增。
     versionSeq.current = Math.max(versionSeq.current + 1, Date.now() * 1000);
     pending.current.set(qid, { raw, version: versionSeq.current });
@@ -558,6 +872,7 @@ function Workspace({ attemptId }: { attemptId: number }) {
   }
 
   async function applyTimer(minutes: number, remember = false) {
+    if (submittingRef.current || leavingRef.current) return;
     const m = Math.round(minutes);
     if (!Number.isFinite(m) || !isValidTimerLimit(m)) {
       toast.error("请输入 1-1440 分钟");
@@ -601,6 +916,7 @@ function Workspace({ attemptId }: { attemptId: number }) {
   }
 
   function toggleMark(qid: number) {
+    if (leavingRef.current || submittingRef.current) return;
     setMarks((prev) => {
       const next = new Set(prev);
       if (next.has(qid)) next.delete(qid);
@@ -633,6 +949,7 @@ function Workspace({ attemptId }: { attemptId: number }) {
     const el = document.getElementById("paper-q-" + id);
     if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
     flashPaper(id);
+    window.setTimeout(() => persistPosition(id), 420);
   }
 
   function selectPaper(id: number) {
@@ -645,7 +962,16 @@ function Workspace({ attemptId }: { attemptId: number }) {
   }
 
   function togglePanel(side: Side) {
-    setLayout((p) => (side === "left" ? { ...p, showLeft: !p.showLeft } : { ...p, showRight: !p.showRight }));
+    if (narrow) {
+      setDrawer((prev) => (prev === side ? null : side));
+      return;
+    }
+    setManualLayout(true);
+    setLayout((p) => {
+      const curLeft = manualLayout ? p.showLeft : autoShowLeft;
+      const curRight = manualLayout ? p.showRight : autoShowRight;
+      return side === "left" ? { ...p, showLeft: !curLeft, showRight: curRight } : { ...p, showLeft: curLeft, showRight: !curRight };
+    });
   }
 
   function nudge(side: Side, e: ReactKeyboardEvent<HTMLDivElement>) {
@@ -661,10 +987,11 @@ function Workspace({ attemptId }: { attemptId: number }) {
   function startDrag(side: Side, e: ReactPointerEvent<HTMLDivElement>) {
     if (e.button !== 0) return;
     e.preventDefault();
+    setManualLayout(true);
     const startX = e.clientX;
     const startW = side === "left" ? layout.left : layout.right;
     const cw = bodyRef.current?.clientWidth ?? window.innerWidth;
-    const other = side === "left" ? (layout.showRight ? layout.right : 0) : layout.showLeft ? layout.left : 0;
+    const other = side === "left" ? (effectiveShowRight ? layout.right : 0) : effectiveShowLeft ? layout.left : 0;
     const min = side === "left" ? LEFT_MIN : RIGHT_MIN;
     const hardMax = side === "left" ? LEFT_MAX : RIGHT_MAX;
     const max = Math.max(min, Math.min(hardMax, cw - other - PAPER_MIN - 2 * HANDLE));
@@ -697,13 +1024,136 @@ function Workspace({ attemptId }: { attemptId: number }) {
     window.addEventListener("pointercancel", finish);
   }
 
-  function goBack() {
-    if (expired) {
+  async function closeDesktopWindow() {
+    if (closingRef.current || leavingRef.current) return;
+    closingRef.current = true;
+    leavingRef.current = true;
+    setLeaving(true);
+    retryExitRef.current = null;
+    const ok = await flushSaves(false);
+    if (!ok) {
+      closingRef.current = false;
+      leavingRef.current = false;
+      setLeaving(false);
+      setClosePending(true);
+      return;
+    }
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      await getCurrentWindow().destroy();
+    } catch (e) {
+      closingRef.current = false;
+      leavingRef.current = false;
+      setLeaving(false);
+      setClosePending(false);
+      toast.error("关闭窗口失败：" + String(e));
+    }
+  }
+
+  async function retrySave() {
+    if (leavingRef.current) return;
+    if (closePending) {
+      setClosePending(false);
+      await closeDesktopWindow();
+      return;
+    }
+    if (blocker.state === "blocked") {
+      await leaveViaBlocker();
+      return;
+    }
+    const pendingExit = retryExitRef.current;
+    if (pendingExit) {
+      await performExit(pendingExit === "__blocked__" ? exitTarget : pendingExit);
+      return;
+    }
+    await flushSaves(false);
+  }
+
+  async function requestExit() {
+    if (leavingRef.current) return;
+    if (timeUpRef.current) {
       toast.message("倒计时已结束，正在自动交卷；交卷成功后再离开。");
       return;
     }
-    if (window.history.length > 1) nav(-1);
-    else nav("/");
+    if (deadlineMs != null && deadlineMs > Date.now()) {
+      setExitTimedIntent("leave");
+      return;
+    }
+    await performExit(exitTarget);
+  }
+
+  function cancelTimedExit() {
+    if (leavingRef.current) return;
+    setExitTimedIntent(null);
+    if (blocker.state === "blocked") blocker.reset();
+  }
+
+  function confirmTimedExit() {
+    if (leavingRef.current) return;
+    const intent = exitTimedIntent;
+    setExitTimedIntent(null);
+    if (intent === "close") {
+      void closeDesktopWindow();
+    } else if (blocker.state === "blocked") {
+      void leaveViaBlocker();
+    } else {
+      void performExit(exitTarget);
+    }
+  }
+
+  function goAnswer(qid: number) {
+    setConfirmOpen(false);
+    answerFocusRef.current = qid;
+    if (narrow) {
+      setDrawer("right");
+    } else if (!effectiveShowRight) {
+      setManualLayout(true);
+      setLayout((p) => ({
+        ...p,
+        showLeft: manualLayout ? p.showLeft : autoShowLeft,
+        showRight: true,
+      }));
+    }
+    jumpToPaper(qid);
+    // 答题卡可能刚从收起状态展开，或抽屉刚开始挂载：等目标控件真正出现且可用后再聚焦。
+    let attempts = 0;
+    const focusControl = () => {
+      const row = document.getElementById("sheet-row-" + qid);
+      const control = row?.querySelector<HTMLElement>(
+        "textarea:not([disabled]), input:not([disabled]), button.sheet-opt:not([disabled])",
+      );
+      if (row && control) {
+        row.scrollIntoView({ block: "nearest" });
+        control.focus();
+        answerFocusRef.current = null;
+        return true;
+      }
+      return false;
+    };
+    const poll = () => {
+      if (focusControl()) return;
+      if (attempts >= 40) {
+        answerFocusRef.current = null;
+        return;
+      }
+      attempts += 1;
+      window.requestAnimationFrame(poll);
+    };
+    window.requestAnimationFrame(poll);
+  }
+
+  function jumpNext(targets: Question[]) {
+    if (!targets.length) return;
+    const cur = currentIdRef.current;
+    const start = orderedQuestions.findIndex((q) => q.id === cur);
+    for (let step = 1; step <= orderedQuestions.length; step += 1) {
+      const q = orderedQuestions[(Math.max(0, start) + step) % orderedQuestions.length];
+      if (q.id !== cur && targets.some((t) => t.id === q.id)) {
+        jumpToPaper(q.id);
+        return;
+      }
+    }
+    jumpToPaper(targets[0].id);
   }
 
   if (loadError) {
@@ -725,18 +1175,38 @@ function Workspace({ attemptId }: { attemptId: number }) {
   }
 
   const gridCols: string[] = [];
-  if (layout.showLeft) gridCols.push(layout.left + "px", HANDLE + "px");
+  if (effectiveShowLeft) gridCols.push(layout.left + "px", HANDLE + "px");
   gridCols.push("minmax(0, 1fr)");
-  if (layout.showRight) gridCols.push(HANDLE + "px", layout.right + "px");
+  if (effectiveShowRight) gridCols.push(HANDLE + "px", layout.right + "px");
 
   const timerText = remaining == null ? "不限时" : fmtClock(remaining);
   const timerWarn = remaining != null && remaining <= 300;
   const autoFailed = expired && autoInfo.phase === "waiting" && autoInfo.failures > 0;
   const autoInFlight = submitting || autoInfo.phase === "submitting" || (expired && autoInfo.failures === 0);
   const autoRetrySec = Math.max(1, Math.ceil((autoInfo.retryInMs ?? 0) / 1000));
-  const sheetLocked = expired || submitting;
+  const sheetLocked = expired || submitting || leaving;
   const saveLabel =
-    saveState === "saving" ? "保存中…" : saveState === "saved" ? "已保存" : saveState === "error" ? "保存失败" : "自动保存";
+    saveState === "saving" ? "保存中…" : saveState === "saved" ? "已保存" : saveState === "error" ? "保存失败" : "待保存";
+  const questionLabel = (qid: number) => attempt.questions.find((q) => q.id === qid)?.label ?? String(qid);
+  const firstFailedId = failedSaveIds[0];
+  const failedSaveText = firstFailedId != null
+    ? (failedSaveIds.length > 1
+        ? `第 ${questionLabel(firstFailedId)} 题等 ${failedSaveIds.length} 道题还没保存，作答保留在此页`
+        : `第 ${questionLabel(firstFailedId)} 题还没保存，作答保留在此页`)
+    : "答案还没保存，作答保留在此页";
+  const orderedQuestions = [...attempt.questions].sort((x, y) => x.number - y.number || x.position - y.position);
+  const unansweredList = orderedQuestions.filter((q) => !(answers[q.id] ?? "").trim());
+  const incompleteList = orderedQuestions.filter((q) => {
+    const raw = (answers[q.id] ?? "").trim();
+    return Boolean(raw) && missingBlankCount(q, raw) > 0;
+  });
+  const markedList = orderedQuestions.filter((q) => marks.has(q.id));
+  const attentionIds = new Set<number>([
+    ...unansweredList.map((q) => q.id),
+    ...incompleteList.map((q) => q.id),
+    ...markedList.map((q) => q.id),
+  ]);
+  const firstAttention = unansweredList[0] ?? incompleteList[0] ?? markedList[0] ?? null;
 
   const timerPopover = (
     <div className="exam-timer-pop" role="dialog" aria-label="倒计时设置">
@@ -747,13 +1217,14 @@ function Workspace({ attemptId }: { attemptId: number }) {
       <div className="timer-presets">
         {presets.map((m) => (
           <span className="timer-preset" key={m}>
-            <button type="button" className="timer-preset-main" onClick={() => applyTimer(m)}>
+            <button type="button" className="timer-preset-main" onClick={() => applyTimer(m)} disabled={leaving}>
               {m} 分钟
             </button>
             <button
               type="button"
               className="timer-preset-x"
               onClick={() => removePreset(m)}
+              disabled={leaving}
               aria-label={"删除预设 " + m + " 分钟"}
               title="删除预设"
             >
@@ -773,13 +1244,14 @@ function Workspace({ attemptId }: { attemptId: number }) {
           placeholder="自定义分钟"
           value={customMin}
           onChange={(e) => setCustomMin(e.target.value)}
+          disabled={leaving}
         />
-        <Button type="submit" size="sm" variant="soft">
+        <Button type="submit" size="sm" variant="soft" disabled={leaving}>
           确定
         </Button>
       </form>
       <div className="timer-links">
-        <button type="button" className="timer-link" onClick={() => applyTimer(0)}>
+        <button type="button" className="timer-link" onClick={() => applyTimer(0)} disabled={leaving}>
           不限时
         </button>
         <button type="button" className="timer-link" onClick={() => setTimerOpen(false)}>
@@ -789,12 +1261,105 @@ function Workspace({ attemptId }: { attemptId: number }) {
     </div>
   );
 
+  const leftPanelContent = (
+    <>
+      <div className="exam-side-head">
+        <div>
+          <div className="exam-side-eyebrow">答题进度</div>
+          <div className="exam-side-sub">已答 {answered} / {total} · 标记 {markedCount}</div>
+        </div>
+      </div>
+      <div className="progress-track">
+        <span style={{ width: (total ? (answered / total) * 100 : 0) + "%" }} />
+      </div>
+      <div className="exam-jumps" role="group" aria-label="循环定位题目">
+        <Button size="sm" variant="ghost" onClick={() => jumpNext(unansweredList)} disabled={unansweredList.length === 0}>
+          下一道未答
+        </Button>
+        <Button size="sm" variant="ghost" onClick={() => jumpNext(markedList)} disabled={markedList.length === 0}>
+          下一道标记
+        </Button>
+      </div>
+      <div className="exam-side-body">
+        {groups.map((g) => (
+          <div className="prog-group" key={g.id}>
+            <div className="prog-group-head" title={g.title}>
+              <span>{shortSection(g.title)}</span>
+              <span>{answeredIn(g)}/{g.questions.length}</span>
+            </div>
+            <div className="prog-grid">
+              {g.questions.map((q) => (
+                <button
+                  key={q.id}
+                  type="button"
+                  className={
+                    "prog-num" +
+                    (isDone(q.id) ? " is-done" : "") +
+                    (marks.has(q.id) ? " is-marked" : "") +
+                    (currentId === q.id ? " is-current" : "")
+                  }
+                  onClick={() => { jumpToPaper(q.id); if (narrow) setDrawer(null); }}
+                  title={shortNo(q) + " · " + qtypeLabel(q.qtype)}
+                  aria-label={"第 " + shortNo(q) + " 题 · " + (isDone(q.id) ? "已答" : "未答") + (marks.has(q.id) ? " · 已标记" : "")}
+                >
+                  {shortNo(q)}
+                </button>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+      <div className="prog-legend">
+        <span><i data-k="todo" />未答</span>
+        <span><i data-k="done" />已答</span>
+        <span><i data-k="mark" />标记</span>
+      </div>
+    </>
+  );
+
+  const rightPanelContent = (
+    <>
+      <div className="exam-side-head">
+        <div>
+          <div className="exam-side-eyebrow">答题卡</div>
+          <div className="exam-side-sub">已答 {answered} / {total} · 标记 {markedCount}</div>
+        </div>
+        <span className="sheet-save" data-state={saveState} role="status">{saveLabel}</span>
+      </div>
+      <div className="exam-side-body">
+        {groups.map((g) => (
+          <div className="sheet-group" key={g.id}>
+            <div className="sheet-group-head" title={g.title}>
+              <span>{shortSection(g.title)}</span>
+              <span className="sheet-group-count">{answeredIn(g)}/{g.questions.length}</span>
+            </div>
+            {g.questions.map((q) => (
+              <SheetRow
+                key={q.id}
+                q={q}
+                value={answers[q.id] ?? ""}
+                current={currentId === q.id}
+                marked={marks.has(q.id)}
+                flash={sheetFlash === q.id}
+                locked={sheetLocked}
+                onChange={(v) => update(q.id, v)}
+                onFocus={() => setCurrentId(q.id)}
+                onJump={() => jumpToPaper(q.id)}
+                onMark={() => toggleMark(q.id)}
+              />
+            ))}
+          </div>
+        ))}
+      </div>
+    </>
+  );
+
   return (
     <div className="exam-wrap" style={{ height: "100dvh" }}>
       <header className="page-head exam-head">
         <div className="exam-head-main">
-          <Button variant="ghost" className="icon-btn exam-back" onClick={goBack} aria-label="返回">
-            <ChevronLeft size={18} />
+          <Button variant="ghost" size="sm" className="exam-back" onClick={() => void requestExit()} disabled={expired || leaving}>
+            <ChevronLeft size={16} /> {leaving ? "正在保存…" : "保存并退出"}
           </Button>
           <div className="exam-head-text">
             <h1 title={attempt.title}>{attempt.title}</h1>
@@ -804,23 +1369,28 @@ function Workspace({ attemptId }: { attemptId: number }) {
           <span className="chip chip-accent exam-answered" title={"已答 " + answered + " / " + total}>
             已答 {answered}/{total}
           </span>
+          <span className="exam-save-status" data-state={saveState} role="status">
+            {saveLabel}
+          </span>
           <button
             type="button"
             className="icon-btn exam-toggle"
-            aria-pressed={layout.showLeft}
-            title={layout.showLeft ? "收起答题进度" : "展开答题进度"}
+            aria-pressed={narrow ? drawer === "left" : effectiveShowLeft}
+            aria-label={narrow ? "答题进度" : effectiveShowLeft ? "收起答题进度" : "展开答题进度"}
+            title={narrow ? "答题进度" : effectiveShowLeft ? "收起答题进度" : "展开答题进度"}
             onClick={() => togglePanel("left")}
           >
-            {layout.showLeft ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}
+            {narrow ? <PanelLeftOpen size={17} /> : effectiveShowLeft ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}
           </button>
           <button
             type="button"
             className="icon-btn exam-toggle"
-            aria-pressed={layout.showRight}
-            title={layout.showRight ? "收起答题卡" : "展开答题卡"}
+            aria-pressed={narrow ? drawer === "right" : effectiveShowRight}
+            aria-label={narrow ? "答题卡" : effectiveShowRight ? "收起答题卡" : "展开答题卡"}
+            title={narrow ? "答题卡" : effectiveShowRight ? "收起答题卡" : "展开答题卡"}
             onClick={() => togglePanel("right")}
           >
-            {layout.showRight ? <PanelRightClose size={17} /> : <PanelRightOpen size={17} />}
+            {narrow ? <PanelRightOpen size={17} /> : effectiveShowRight ? <PanelRightClose size={17} /> : <PanelRightOpen size={17} />}
           </button>
           <div className="paper-wrap" ref={paperWrap}>
             <button
@@ -862,7 +1432,7 @@ function Workspace({ attemptId }: { attemptId: number }) {
               data-open={timerOpen ? "true" : "false"}
               aria-haspopup="dialog"
               aria-expanded={timerOpen}
-              disabled={expired}
+              disabled={expired || leaving}
               onClick={() => setTimerOpen((v) => !v)}
               title={expired ? "已到交卷时间，不能再修改倒计时" : "设置倒计时"}
             >
@@ -875,15 +1445,40 @@ function Workspace({ attemptId }: { attemptId: number }) {
             variant="primary"
             size="sm"
             onClick={() => {
+              if (leaving || leavingRef.current) return;
               if (expired) void doSubmit();
               else setConfirmOpen(true);
             }}
-            disabled={submitting || (expired && !autoFailed)}
+            disabled={submitting || leaving || (expired && !autoFailed)}
           >
             <Send size={14} /> {expired ? (autoFailed ? (submitting ? "重试中…" : "重试交卷") : "自动交卷中…") : submitting ? "交卷中…" : "交卷"}
           </Button>
         </div>
       </header>
+
+      {failedSaveIds.length > 0 && saveState === "error" ? (
+        <div className="exam-error-banner" role="alert">
+          <div>
+            <b>{failedSaveText}</b>
+            <span>{closePending ? "窗口保持打开；重试保存成功后再关闭。" : "已保留当前输入，请检查存储或应用状态后重试。"}</span>
+          </div>
+          <Button size="sm" variant="soft" onClick={() => void retrySave()} disabled={leaving}>
+            {leaving ? "正在保存…" : closePending ? "重试保存并关闭" : "重试保存"}
+          </Button>
+        </div>
+      ) : null}
+
+      {submitError && !expired ? (
+        <div className="exam-error-banner is-submit" role="alert">
+          <div>
+            <b>交卷没有完成</b>
+            <span>{submitError}</span>
+          </div>
+          <Button size="sm" variant="primary" onClick={() => void doSubmit(false)} disabled={submitting}>
+            {submitting ? "重试中…" : "重试交卷"}
+          </Button>
+        </div>
+      ) : null}
 
       {expired ? (
         <div className={"exam-auto-banner" + (autoFailed ? " is-failed" : "")} role="alert">
@@ -902,7 +1497,7 @@ function Workspace({ attemptId }: { attemptId: number }) {
             </span>
           </div>
           {autoFailed ? (
-            <Button size="sm" variant="soft" onClick={() => void doSubmit()} disabled={submitting}>
+            <Button size="sm" variant="soft" onClick={() => void doSubmit(false)} disabled={submitting}>
               {submitting ? "重试中…" : "立即重试交卷"}
             </Button>
           ) : null}
@@ -910,67 +1505,9 @@ function Workspace({ attemptId }: { attemptId: number }) {
       ) : null}
 
       <div className="exam-body" ref={bodyRef} style={{ gridTemplateColumns: gridCols.join(" ") }}>
-        {layout.showLeft ? (
-          <aside className="col-progress">
-            <div className="exam-side-head">
-              <div>
-                <div className="exam-side-eyebrow">答题进度</div>
-                <div className="exam-side-sub">
-                  已答 {answered} / {total} · 标记 {markedCount}
-                </div>
-              </div>
-            </div>
-            <div className="progress-track">
-              <span style={{ width: (total ? (answered / total) * 100 : 0) + "%" }} />
-            </div>
-            <div className="exam-side-body">
-              {groups.map((g) => (
-                <div className="prog-group" key={g.id}>
-                  <div className="prog-group-head" title={g.title}>
-                    <span>{shortSection(g.title)}</span>
-                    <span>
-                      {answeredIn(g)}/{g.questions.length}
-                    </span>
-                  </div>
-                  <div className="prog-grid">
-                    {g.questions.map((q) => (
-                      <button
-                        key={q.id}
-                        type="button"
-                        className={
-                          "prog-num" +
-                          (isDone(q.id) ? " is-done" : "") +
-                          (marks.has(q.id) ? " is-marked" : "") +
-                          (currentId === q.id ? " is-current" : "")
-                        }
-                        onClick={() => jumpToPaper(q.id)}
-                        title={shortNo(q) + " · " + qtypeLabel(q.qtype)}
-                      >
-                        {shortNo(q)}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-            <div className="prog-legend">
-              <span>
-                <i data-k="todo" />
-                未答
-              </span>
-              <span>
-                <i data-k="done" />
-                已答
-              </span>
-              <span>
-                <i data-k="mark" />
-                标记
-              </span>
-            </div>
-          </aside>
-        ) : null}
+        {effectiveShowLeft ? <aside className="col-progress">{leftPanelContent}</aside> : null}
 
-        {layout.showLeft ? (
+        {effectiveShowLeft ? (
           <div
             className="exam-handle"
             role="separator"
@@ -1020,7 +1557,7 @@ function Workspace({ attemptId }: { attemptId: number }) {
           </div>
         </section>
 
-        {layout.showRight ? (
+        {effectiveShowRight ? (
           <div
             className="exam-handle"
             role="separator"
@@ -1033,69 +1570,123 @@ function Workspace({ attemptId }: { attemptId: number }) {
           />
         ) : null}
 
-        {layout.showRight ? (
-          <aside className="col-sheet">
-            <div className="exam-side-head">
-              <div>
-                <div className="exam-side-eyebrow">答题卡</div>
-                <div className="exam-side-sub">
-                  已答 {answered} / {total} · 标记 {markedCount}
-                </div>
-              </div>
-              <span className="sheet-save" data-state={saveState} role="status">
-                {saveLabel}
-              </span>
-            </div>
-            <div className="exam-side-body">
-              {groups.map((g) => (
-                <div className="sheet-group" key={g.id}>
-                  <div className="sheet-group-head" title={g.title}>
-                    <span>{shortSection(g.title)}</span>
-                    <span className="sheet-group-count">
-                      {answeredIn(g)}/{g.questions.length}
-                    </span>
-                  </div>
-                  {g.questions.map((q) => (
-                    <SheetRow
-                      key={q.id}
-                      q={q}
-                      value={answers[q.id] ?? ""}
-                      current={currentId === q.id}
-                      marked={marks.has(q.id)}
-                      flash={sheetFlash === q.id}
-                      locked={sheetLocked}
-                      onChange={(v) => update(q.id, v)}
-                      onFocus={() => setCurrentId(q.id)}
-                      onJump={() => jumpToPaper(q.id)}
-                      onMark={() => toggleMark(q.id)}
-                    />
-                  ))}
-                </div>
-              ))}
-            </div>
-          </aside>
-        ) : null}
+        {effectiveShowRight ? <aside className="col-sheet">{rightPanelContent}</aside> : null}
       </div>
 
-      <Modal open={confirmOpen} onClose={() => setConfirmOpen(false)} title="确认交卷" width={420}>
+      {narrow && drawer ? (
+        <>
+          <div className="exam-drawer-backdrop" onClick={() => setDrawer(null)} />
+          <aside
+            ref={drawerRef}
+            tabIndex={-1}
+            className={"exam-drawer exam-drawer-" + drawer}
+            role="dialog"
+            aria-modal="true"
+            aria-label={drawer === "left" ? "答题进度" : "答题卡"}
+          >
+            <div className="exam-drawer-bar">
+              <b>{drawer === "left" ? "答题进度" : "答题卡"}</b>
+              <button type="button" className="icon-btn" onClick={() => setDrawer(null)} aria-label="关闭面板">
+                <X size={18} />
+              </button>
+            </div>
+            {drawer === "left" ? leftPanelContent : rightPanelContent}
+          </aside>
+        </>
+      ) : null}
+      <Modal open={confirmOpen} onClose={() => setConfirmOpen(false)} title="检查交卷" width={500}>
         <p className="exam-confirm-text">
-          已答 {answered} / {total} 题{unanswered > 0 ? "，还有 " + unanswered + " 题未答" : "，全部作答完成"}。
+          已答 {answered} / {total} 题，标记 {markedCount} 题。
         </p>
+        {unansweredList.length > 0 ? (
+          <div className="exam-confirm-group">
+            <span className="exam-confirm-label">未答 {unansweredList.length} 题</span>
+            <div className="exam-confirm-nums">
+              {unansweredList.map((q) => (
+                <button type="button" key={q.id} className="exam-confirm-num is-missing" onClick={() => goAnswer(q.id)}>
+                  {q.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+        {incompleteList.length > 0 ? (
+          <div className="exam-confirm-note" role="alert">
+            尚有空未填：{incompleteList.map((q) => q.label).join("、")}（共 {incompleteList.length} 题）
+          </div>
+        ) : null}
+        {markedList.length > 0 ? (
+          <div className="exam-confirm-group">
+            <span className="exam-confirm-label">标记 {markedList.length} 题</span>
+            <div className="exam-confirm-nums">
+              {markedList.map((q) => (
+                <button type="button" key={q.id} className="exam-confirm-num is-marked" onClick={() => goAnswer(q.id)}>
+                  {q.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+        {unansweredList.length || incompleteList.length || markedList.length ? (
+          <p className="small muted">
+            {unansweredList.length === 0 && incompleteList.length === 0 ? "题目都已作答，可以交卷。" : "点题号可回到对应题目补答。"}
+            {attentionIds.size > 0 ? `两组去重后共涉及 ${attentionIds.size} 题。` : ""}
+          </p>
+        ) : (
+          <p className="small muted">全部作答完成，没有未答或空未填。</p>
+        )}
         <p className="small muted">交卷后答案会立即显示，不能再修改。</p>
         <div className="exam-confirm-actions">
-          <Button variant="ghost" onClick={() => setConfirmOpen(false)}>
-            继续作答
-          </Button>
-          <Button
-            variant="primary"
-            disabled={submitting}
-            onClick={() => {
-              setConfirmOpen(false);
-              void doSubmit();
-            }}
-          >
-            {submitting ? "交卷中…" : "确认交卷"}
-          </Button>
+          {unansweredList.length > 0 || incompleteList.length > 0 ? (
+            <>
+              <Button variant="ghost" onClick={() => setConfirmOpen(false)}>继续作答</Button>
+              <Button variant="danger" disabled={submitting} onClick={() => { setConfirmOpen(false); void doSubmit(); }}>
+                {submitting ? "交卷中…" : "仍要交卷"}
+              </Button>
+              <Button
+                variant="primary"
+                data-autofocus
+                onClick={() => { if (firstAttention) goAnswer(firstAttention.id); else setConfirmOpen(false); }}
+              >
+                去补答{firstAttention ? `：第 ${firstAttention.label} 题` : ""}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button variant="ghost" onClick={() => setConfirmOpen(false)} data-autofocus>返回检查</Button>
+              <Button
+                variant="primary"
+                disabled={submitting}
+                onClick={() => {
+                  setConfirmOpen(false);
+                  void doSubmit();
+                }}
+              >
+                {submitting ? "交卷中…" : "确认交卷"}
+              </Button>
+            </>
+          )}
+        </div>
+      </Modal>
+
+      <Modal open={exitTimedIntent !== null} onClose={cancelTimedExit} title="限时练习仍会计时" width={440}>
+        <div className="vstack" style={{ gap: 10 }}>
+          <p style={{ margin: 0 }}>
+            本次练习将在 <b>{deadlineMs != null ? formatDeadline(deadlineMs) : "原定时间"}</b> 截止。
+          </p>
+          <p className="small muted" style={{ margin: 0 }}>
+            {exitTimedIntent === "close" ? "关闭后仍计时；下次打开可以继续，到时将自动交卷。" : "退出后仍计时；截止前可以回来继续，到时将自动交卷。"}
+          </p>
+          <div className="exam-confirm-actions">
+            <Button variant="ghost" onClick={cancelTimedExit} disabled={leaving} data-autofocus>继续作答</Button>
+            <Button
+              variant="primary"
+              disabled={leaving}
+              onClick={confirmTimedExit}
+            >
+              {leaving ? "正在保存…" : exitTimedIntent === "close" ? "保存并关闭" : "保存并退出"}
+            </Button>
+          </div>
         </div>
       </Modal>
     </div>
@@ -1296,6 +1887,30 @@ function SheetRow({
 
 function clamp(n: number, lo: number, hi: number) {
   return Math.min(hi, Math.max(lo, n));
+}
+
+/** 多空题按空位检查完整性：未答单独统计，这里只返回已作答后仍为空的空位数。 */
+function missingBlankCount(q: Question, raw: string): number {
+  if (!raw.trim()) return 0;
+  const answer = q.answer ?? {};
+  let slots = 1;
+  if (q.qtype === "matching") {
+    if (Array.isArray(answer.correct)) slots = Math.max(1, answer.correct.length);
+    else if (typeof answer.correct === "string") slots = Math.max(1, answer.correct.split(/[,\s，、]+/).filter(Boolean).length);
+  } else if (q.qtype === "fill_blank" || q.qtype === "cloze") {
+    const stem = q.stem ?? "";
+    const htmlBlanks = (stem.match(/class=["'][^"']*\bblank\b/g) ?? []).length;
+    const textBlanks = (stem.match(/_{2,}|\{\{\s*blank\s*:/g) ?? []).length;
+    slots = Math.max(1, htmlBlanks + textBlanks);
+    if (Array.isArray(answer.correct)) slots = Math.max(slots, answer.correct.length);
+  } else {
+    return 0;
+  }
+  if (slots <= 1) return 0;
+  const parts = /[，,;；、\n\t]/.test(raw) ? raw.split(/[，,;；、\n\t]+/) : raw.split(/\s+/);
+  const empty = parts.filter((p) => !p.trim()).length;
+  const short = Math.max(0, slots - parts.filter((p) => p.trim()).length);
+  return empty + short;
 }
 
 function pointsOf(qs: Question[]) {

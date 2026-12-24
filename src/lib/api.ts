@@ -71,12 +71,13 @@ export const api = {
   setAttemptTimer: (attemptId: number, minutes: number | null) =>
     cmd<AttemptTimer>("set_attempt_timer", { attemptId, minutes }),
   selfGrade: (attemptId: number, questionId: number, score: number) => cmd<null>("self_grade", { attemptId, questionId, score }),
-  listRecords: (p: { from?: string; to?: string; limit?: number; offset?: number } = {}) =>
-    cmd<RecordPage>("list_records", { from: p.from ?? null, to: p.to ?? null, limit: p.limit ?? null, offset: p.offset ?? null }),
+  listRecords: (p: { from?: string; to?: string; status?: string; limit?: number; offset?: number } = {}) =>
+    cmd<RecordPage>("list_records", { from: p.from ?? null, to: p.to ?? null, status: p.status ?? null, limit: p.limit ?? null, offset: p.offset ?? null }),
   getHomeOverview: () => cmd<HomeOverview>("get_home_overview"),
   listDrafts: (p: { setId?: number; mode?: string } = {}) =>
     cmd<AttemptSummary[]>("list_drafts", { setId: p.setId ?? null, mode: p.mode ?? null }),
-  listRecordIds: (from?: string, to?: string) => cmd<number[]>("list_record_ids", { from: from ?? null, to: to ?? null }),
+  listRecordIds: (from?: string, to?: string, status?: string) =>
+    cmd<number[]>("list_record_ids", { from: from ?? null, to: to ?? null, status: status ?? null }),
   deleteAttempt: (attemptId: number) => cmd<null>("delete_attempt", { attemptId }),
   listMistakes: () => cmd<Mistake[]>("list_mistakes"),
   collectMistakes: (questionIds: number[], origin = "manual", attemptId?: number) =>

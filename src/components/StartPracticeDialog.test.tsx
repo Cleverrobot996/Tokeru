@@ -10,6 +10,7 @@ import type { AppSettings, AttemptSummary } from "../lib/types";
 vi.mock("../lib/api", () => ({
   api: {
     getSettings: vi.fn(),
+    listDrafts: vi.fn(),
     createAttempt: vi.fn(),
     restartAttempt: vi.fn(),
     deleteAttempt: vi.fn(),
@@ -26,6 +27,7 @@ const draft: AttemptSummary = {
   id: 9, set_id: 5, title: "测试卷", mode: "exam", status: "in_progress",
   started_at: "2026-12-17 10:00:00", finished_at: null, total_score: 0, max_score: 10,
   question_count: 3, answered_count: 1, pending_count: 0, last_saved_at: "2026-12-17 10:01:00",
+  time_limit: 120, timer_deadline_ms: null, zero_count: 0,
 };
 
 function renderDialog(props: Partial<Parameters<typeof StartPracticeDialog>[0]> = {}) {
@@ -44,6 +46,7 @@ describe("开始练习弹窗", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.getSettings).mockResolvedValue(settings);
+    vi.mocked(api.listDrafts).mockResolvedValue([]);
   });
   afterEach(cleanup);
 
@@ -52,7 +55,7 @@ describe("开始练习弹窗", () => {
     const { onStarted } = renderDialog();
     await screen.findByText("本卷建议 120 分钟");
     await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.getByText("将清除这次练习的 1 道作答，重新开始后无法恢复。")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "自定义" }));
     fireEvent.change(screen.getByLabelText("自定义分钟数"), { target: { value: "900" } });
     fireEvent.click(screen.getByRole("button", { name: /清除并重新开始/ }));
@@ -70,8 +73,50 @@ describe("开始练习弹窗", () => {
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith("开始失败：clearing failed"));
     expect(api.restartAttempt).toHaveBeenCalledWith({ attemptId: 9, setId: 5, title: "测试卷", timeLimit: 120 });
     expect(api.createAttempt).not.toHaveBeenCalled();
-    expect(api.deleteAttempt).not.toHaveBeenCalled();
     expect(onStarted).not.toHaveBeenCalled();
+    expect((await screen.findAllByRole("alert")).some((el) => el.textContent?.includes("开始失败"))).toBe(true);
     expect(screen.getByRole("button", { name: /清除并重新开始/ })).toHaveProperty("disabled", false);
+  });
+
+  it("自定义分钟保留原始输入，1.5、负数和 1441 原位报错并禁用开始", async () => {
+    vi.mocked(api.createAttempt).mockResolvedValue(100);
+    renderDialog({ draft: null });
+    await screen.findByText("本卷建议 120 分钟");
+    fireEvent.click(screen.getByRole("button", { name: "自定义" }));
+    const input = screen.getByLabelText("自定义分钟数") as HTMLInputElement;
+    for (const bad of ["1.5", "-5", "1441"]) {
+      fireEvent.change(input, { target: { value: bad } });
+      expect(input.value).toBe(bad);
+      expect(screen.getByRole("alert").textContent).toContain("整数");
+      expect(screen.getByRole("button", { name: /开始练习/ })).toHaveProperty("disabled", true);
+    }
+    fireEvent.change(input, { target: { value: "1" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: /开始练习/ })).toHaveProperty("disabled", false);
+    fireEvent.click(screen.getByRole("button", { name: /开始练习/ }));
+    await waitFor(() => expect(api.createAttempt).toHaveBeenCalledWith({ setId: 5, mode: "exam", title: "测试卷", timeLimit: 1 }));
+  });
+
+  it("普通开练发现同卷草稿时先给继续或另开，另开时说明采用当前题库版本", async () => {
+    vi.mocked(api.listDrafts).mockResolvedValue([draft, { ...draft, id: 10, question_count: 5, started_at: "2026-12-18 09:00:00" }]);
+    vi.mocked(api.createAttempt).mockResolvedValue(101);
+    renderDialog({ draft: null });
+    await screen.findAllByText("继续已有练习");
+    expect(screen.getAllByText(/开始于/).length).toBe(2);
+    expect(screen.getByText("3 题")).toBeTruthy();
+    expect(screen.getByText("5 题")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "另开一次" }));
+    expect(await screen.findByText("另开一次将采用当前题库版本，并新建一份练习。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /开始练习/ }));
+    await waitFor(() => expect(api.listDrafts).toHaveBeenCalledWith({ setId: 5, mode: "exam" }));
+    expect(api.createAttempt).toHaveBeenCalledWith({ setId: 5, mode: "exam", title: "测试卷", timeLimit: 120 });
+  });
+
+  it("查找进度失败时显示重试并保持弹窗打开", async () => {
+    vi.mocked(api.listDrafts).mockRejectedValue(new Error("读取失败"));
+    renderDialog({ draft: null });
+    expect(await screen.findByText(/读取未完成练习失败/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /重试/ })).toBeTruthy();
+    expect(api.createAttempt).not.toHaveBeenCalled();
   });
 });

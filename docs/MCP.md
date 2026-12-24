@@ -205,14 +205,14 @@ Tokeru 没有 stdio transport。只支持 stdio 的客户端不能直接通过 c
 | **list_tags** | 列出全部标签、使用次数、所属标签栏和颜色。 | 无 |
 | **list_tag_groups** | 列出标签栏（学科、题型、难度、自定义）。 | 无 |
 | **bank_stats** | 题库统计：试卷数、题目数、分区数、材料数、标签数、练习记录数、错题数。 | 无 |
-| **list_records** | 列出练习记录（含进行中），可按日期范围过滤并分页，返回 total 与 records。 | from、to（YYYY-MM-DD 含边界）；limit（1–500，默认 100）、offset |
+| **list_records** | 列出练习记录（含进行中），可按日期与状态过滤并分页，返回 total 与 records。 | from、to（YYYY-MM-DD 含边界）；status（in_progress／pending／done，省略为全部）；limit（1–500，默认 100）、offset |
 | **get_attempt** | 读取一次练习的作答、得分、AI 评语和关联题目。 | attempt_id |
 
 几个返回口径：
 
 - list_bank 默认只返回未归档题（archived=active），按 position 排序；limit 默认 100，范围 1–2000，offset 可翻页；筛选条件在 SQL 中执行，返回 total（真实总数）、questions 与 matched_set_ids。支持 tags（同标签栏 OR、跨栏 AND）、q、set_id、section_id、qtype、folder_id。
 - search_questions 与 list_bank 共用参数和查询路径；区别只是调用意图。需要精确搜索时两者都可，参数以 q 为主。
-- list_records 包含已交卷与进行中记录，按最近完成/保存时间倒序分页；返回 total 与当前页 records（每条含 last_saved_at）。
+- list_records 包含已交卷与进行中记录，按最近完成/保存时间倒序分页；返回 total 与当前页 records（每条含 last_saved_at、time_limit、timer_deadline_ms、zero_count）。status=pending 表示已交卷且仍有已作答未判分的题，done 表示已交卷且全部已判。
 - bank_stats 的 attempts 是 attempts 表的总行数；list_records 同样涵盖进行中与已交卷，两者口径一致。
 - 工具返回字段使用 snake_case，例如 question_count、section_count、last_attempt_at、set_id。
 

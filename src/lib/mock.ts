@@ -47,7 +47,20 @@ type MockAnswer = {
   version?: number;
 };
 
-type MockAttempt = AttemptSummary & {
+type MockAttempt = {
+  id: number;
+  set_id: number | null;
+  title: string;
+  mode: AttemptMode;
+  status: "in_progress" | "submitted";
+  started_at: string;
+  finished_at: string | null;
+  total_score: number;
+  max_score: number;
+  /** 演示数据里写入的展示字段；真实摘要由 toSummary 动态计算。 */
+  question_count?: number;
+  answered_count?: number;
+  pending_count?: number;
   question_ids: number[];
   time_limit: number;
   timer_deadline_ms?: number | null;
@@ -406,6 +419,9 @@ function toSummary(a: MockAttempt, state: MockState): AttemptSummary {
       .map((x) => x.updated_at ?? a.started_at)
       .sort()
       .pop() ?? a.started_at,
+    time_limit: a.time_limit ?? 0,
+    timer_deadline_ms: a.timer_deadline_ms ?? null,
+    zero_count: state.answers.filter((x) => x.attempt_id === a.id && x.raw.trim() && x.is_correct === 0).length,
   };
 }
 
@@ -839,6 +855,10 @@ export async function mockCommand<T>(name: string, args: Record<string, any> = {
         materials: clone(materials.filter((m) => qs.some((q) => q.material_id === m.id))),
         time_limit: attempt.time_limit,
         timer_deadline_ms: attempt.timer_deadline_ms ?? null,
+        registered_mistake_ids: Object.keys(state.mistakeEvents ?? {})
+          .filter((key) => key.startsWith(attempt.id + ":"))
+          .map((key) => Number(key.slice(key.indexOf(":") + 1)))
+          .filter((id) => Number.isFinite(id)),
         set: attempt.set_id ? setSummary() : null,
       };
       return out as T;
@@ -916,8 +936,15 @@ export async function mockCommand<T>(name: string, args: Record<string, any> = {
         const d = (a.finished_at ?? a.started_at).slice(0, 10);
         return (!args.from || d >= args.from) && (!args.to || d <= args.to);
       };
+      const matchesStatus = (a: MockAttempt) => {
+        if (args.status === "in_progress") return a.status === "in_progress";
+        if (args.status === "pending") return a.status === "submitted" && toSummary(a, state).pending_count > 0;
+        if (args.status === "done") return a.status === "submitted" && toSummary(a, state).pending_count === 0;
+        return true;
+      };
       const all = state.attempts
         .filter((a) => a.status === "submitted" || a.status === "in_progress")
+        .filter(matchesStatus)
         .filter(inRange)
         .sort((a, b) => (b.finished_at ?? b.started_at).localeCompare(a.finished_at ?? a.started_at) || b.id - a.id);
       const offset = Math.max(0, Number(args.offset) || 0);
@@ -954,7 +981,13 @@ export async function mockCommand<T>(name: string, args: Record<string, any> = {
         const d = (a.finished_at ?? a.started_at).slice(0, 10);
         return (!args.from || d >= args.from) && (!args.to || d <= args.to);
       };
-      return state.attempts.filter((a) => a.status === "submitted" || a.status === "in_progress").filter(inRange).map((a) => a.id) as T;
+      const matchesStatus = (a: MockAttempt) => {
+        if (args.status === "in_progress") return a.status === "in_progress";
+        if (args.status === "pending") return a.status === "submitted" && toSummary(a, state).pending_count > 0;
+        if (args.status === "done") return a.status === "submitted" && toSummary(a, state).pending_count === 0;
+        return true;
+      };
+      return state.attempts.filter((a) => a.status === "submitted" || a.status === "in_progress").filter(matchesStatus).filter(inRange).map((a) => a.id) as T;
     }
     case "delete_attempt": {
       const idx = state.attempts.findIndex((a) => a.id === args.attemptId);

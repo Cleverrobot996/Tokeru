@@ -364,13 +364,16 @@ pub fn attempt_summary(conn: &Connection, id: i64) -> Result<AttemptSummary, Str
          (SELECT COUNT(*) FROM attempt_questions q WHERE q.attempt_id=a.id),
          (SELECT COUNT(*) FROM answers x WHERE x.attempt_id=a.id AND trim(x.raw)<>''),
          (SELECT MAX(x.updated_at) FROM answers x WHERE x.attempt_id=a.id AND trim(x.raw)<>''),
-         (SELECT COUNT(*) FROM answers x WHERE x.attempt_id=a.id AND trim(x.raw)<>'' AND (x.graded_by='pending' OR x.is_correct IS NULL))
+         (SELECT COUNT(*) FROM answers x WHERE x.attempt_id=a.id AND trim(x.raw)<>'' AND (x.graded_by='pending' OR x.is_correct IS NULL)),
+         a.time_limit,a.timer_deadline_ms,
+         (SELECT COUNT(*) FROM answers x WHERE x.attempt_id=a.id AND trim(x.raw)<>'' AND x.is_correct=0)
          FROM attempts a WHERE a.id=?",
         params![id],
         |r| Ok(AttemptSummary {
             id: r.get(0)?, set_id: r.get(1)?, title: r.get(2)?, mode: r.get(3)?, status: r.get(4)?,
             started_at: r.get(5)?, finished_at: r.get(6)?, total_score: r.get(7)?, max_score: r.get(8)?,
             question_count: r.get(9)?, answered_count: r.get(10)?, pending_count: r.get(12)?, last_saved_at: r.get(11)?,
+            time_limit: r.get(13)?, timer_deadline_ms: r.get(14)?, zero_count: r.get(15)?,
         }),
     )
     .map_err(|e| e.to_string())
@@ -461,10 +464,15 @@ pub fn get_attempt_detail(conn: &Connection, id: i64) -> Result<AttemptDetail, S
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    Ok(AttemptDetail { summary, question_ids: ids, questions, sections, materials, time_limit, timer_deadline_ms, set })
+    let registered_mistake_ids: Vec<i64> = {
+        let mut stmt = conn.prepare("SELECT question_id FROM mistake_events WHERE attempt_id=? ORDER BY question_id").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    Ok(AttemptDetail { summary, question_ids: ids, questions, sections, materials, time_limit, timer_deadline_ms, registered_mistake_ids, set })
 }
 
-fn records_where(from: &Option<String>, to: &Option<String>) -> (String, Vec<rusqlite::types::Value>) {
+fn records_where(from: &Option<String>, to: &Option<String>, status: &Option<String>) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value as SqlValue;
     let mut where_sql = "a.status IN ('submitted','in_progress')".to_string();
     let mut args: Vec<SqlValue> = Vec::new();
@@ -476,14 +484,20 @@ fn records_where(from: &Option<String>, to: &Option<String>) -> (String, Vec<rus
         where_sql.push_str(" AND date(COALESCE(a.finished_at,a.started_at))<=date(?)");
         args.push(SqlValue::Text(v.clone()));
     }
+    match status.as_deref() {
+        Some("in_progress") => where_sql.push_str(" AND a.status='in_progress'"),
+        Some("pending") => where_sql.push_str(&format!(" AND a.status='submitted' AND EXISTS (SELECT 1 FROM answers x WHERE x.attempt_id=a.id AND {PENDING_ANSWER_WHERE})")),
+        Some("done") => where_sql.push_str(&format!(" AND a.status='submitted' AND NOT EXISTS (SELECT 1 FROM answers x WHERE x.attempt_id=a.id AND {PENDING_ANSWER_WHERE})")),
+        _ => {}
+    }
     (where_sql, args)
 }
 
 const RECORD_ORDER: &str = " ORDER BY COALESCE(a.finished_at,(SELECT MAX(x.updated_at) FROM answers x WHERE x.attempt_id=a.id AND trim(x.raw)<>''),a.started_at) DESC, a.id DESC";
 
 /// 练习记录（含进行中）按日期筛选后分页，同时返回筛选结果真实总数。
-pub fn list_records(conn: &Connection, from: Option<String>, to: Option<String>, limit: Option<i64>, offset: Option<i64>) -> Result<(Vec<AttemptSummary>, i64), String> {
-    let (where_sql, args) = records_where(&from, &to);
+pub fn list_records(conn: &Connection, from: Option<String>, to: Option<String>, status: Option<String>, limit: Option<i64>, offset: Option<i64>) -> Result<(Vec<AttemptSummary>, i64), String> {
+    let (where_sql, args) = records_where(&from, &to, &status);
     let total: i64 = conn
         .query_row(&format!("SELECT COUNT(*) FROM attempts a WHERE {where_sql}"), rusqlite::params_from_iter(args.iter()), |r| r.get(0))
         .map_err(|e| e.to_string())?;
@@ -522,6 +536,8 @@ fn attempt_summaries(conn: &Connection, ids: &[i64]) -> Result<Vec<AttemptSummar
 }
 
 /// 首页按状态在全库统计数量，并取最近待办；较早的草稿和待评不会因最近的记录分页而消失。
+/// 草稿先从全库按紧急程度选出：已到时优先，其次最早截止的限时练习，最后才是最近保存的不限时草稿；
+/// 截取前 20 条发生在排序之后，避免大量较新的普通草稿把已到时或最早截止的草稿挤出首页。
 pub fn home_overview(conn: &Connection) -> Result<HomeOverview, String> {
     let in_progress_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM attempts WHERE status='in_progress'", [], |r| r.get(0))
@@ -540,10 +556,23 @@ pub fn home_overview(conn: &Connection) -> Result<HomeOverview, String> {
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    let draft_ids = attempt_ids_by_sql(
-        conn,
-        &format!("SELECT a.id FROM attempts a WHERE a.status='in_progress'{RECORD_ORDER} LIMIT {HOME_RECENT_LIMIT}"),
-    )?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let draft_ids = {
+        let sql = format!(
+            "SELECT a.id FROM attempts a WHERE a.status='in_progress' ORDER BY \
+             CASE WHEN a.timer_deadline_ms IS NOT NULL AND a.timer_deadline_ms <= ?1 THEN 0 \
+                  WHEN a.timer_deadline_ms IS NOT NULL THEN 1 ELSE 2 END ASC, \
+             CASE WHEN a.timer_deadline_ms IS NOT NULL THEN a.timer_deadline_ms END ASC, \
+             COALESCE((SELECT MAX(x.updated_at) FROM answers x WHERE x.attempt_id=a.id AND trim(x.raw)<>''),a.started_at) DESC, \
+             a.id DESC LIMIT {HOME_RECENT_LIMIT}"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![now_ms], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
     let pending_ids = attempt_ids_by_sql(
         conn,
         &format!(
@@ -589,8 +618,8 @@ pub fn list_drafts(conn: &Connection, set_id: Option<i64>, mode: Option<String>)
     attempt_summaries(conn, &ids)
 }
 
-pub fn list_record_ids(conn: &Connection, from: Option<String>, to: Option<String>) -> Result<Vec<i64>, String> {
-    let (where_sql, args) = records_where(&from, &to);
+pub fn list_record_ids(conn: &Connection, from: Option<String>, to: Option<String>, status: Option<String>) -> Result<Vec<i64>, String> {
+    let (where_sql, args) = records_where(&from, &to, &status);
     let sql = format!("SELECT a.id FROM attempts a WHERE {where_sql}{RECORD_ORDER}");
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let ids = stmt

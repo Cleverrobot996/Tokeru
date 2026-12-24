@@ -140,6 +140,12 @@ pub struct AttemptSummary {
     pub pending_count: i64,
     /// 最近一次保存作答的时间（进行中练习用于排序与「续做」入口）。
     pub last_saved_at: Option<String>,
+    /// 下单时写入的限时分钟数（0 表示不限时）。
+    pub time_limit: i64,
+    /// 持久化的倒计时截止时刻（Unix 毫秒，UTC）；不限时为 None。
+    pub timer_deadline_ms: Option<i64>,
+    /// 已作答且被判定为 0 分的题数，用于首页与记录摘要。
+    pub zero_count: i64,
 }
 
 #[derive(Serialize, Clone)]
@@ -153,6 +159,8 @@ pub struct AttemptDetail {
     pub time_limit: i64,
     /// 持久化的倒计时截止时刻（Unix 毫秒，UTC）；不限时为 None。
     pub timer_deadline_ms: Option<i64>,
+    /// 本次练习里已经登记过错因的题目；用于区分「本次已登记」与「已在复练清单」。
+    pub registered_mistake_ids: Vec<i64>,
     pub set: Option<SetSummary>,
 }
 

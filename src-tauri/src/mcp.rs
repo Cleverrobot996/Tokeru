@@ -356,6 +356,9 @@ pub struct ListRecordsParams {
     /// 分页偏移量，从 0 开始。
     #[serde(default)]
     pub offset: Option<i64>,
+    /// 状态筛选：in_progress / pending / done；省略为全部。
+    #[serde(default)]
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -606,9 +609,9 @@ impl TokeruMcp {
         Ok(Json(stats))
     }
 
-    #[tool(name = "list_records", description = "列出练习记录（含进行中），可按日期范围过滤并分页，返回真实总数 total 与当前页 records。", annotations(read_only_hint = true, idempotent_hint = true))]
+    #[tool(name = "list_records", description = "列出练习记录（含进行中），可按日期范围与状态（in_progress/pending/done）过滤并分页，返回真实总数 total 与当前页 records。", annotations(read_only_hint = true, idempotent_hint = true))]
     async fn list_records(&self, Parameters(p): Parameters<ListRecordsParams>) -> Result<Json<Value>, McpError> {
-        let (records, total) = self.with_conn(|c| repo::list_records(c, p.from, p.to, p.limit, p.offset))?;
+        let (records, total) = self.with_conn(|c| repo::list_records(c, p.from, p.to, p.status, p.limit, p.offset))?;
         ok(RecordPage { total, records })
     }
 

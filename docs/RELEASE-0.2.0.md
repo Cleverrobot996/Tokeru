@@ -2,6 +2,8 @@
 
 修复了大量已知bug。
 
+2026-12-24 重新打包发布：在 0.2.0 基础上并入本轮交互重构、复查补修与对应回归测试，并以本次构建替换原 0.2.0 发布。
+
 ## 交付物
 
 | 文件 | 说明 |
@@ -15,12 +17,11 @@ GitHub Release：https://github.com/Cleverrobot996/Tokeru/releases/tag/v0.2.0
 ## 验证
 
 - `pnpm exec tsc --noEmit` 通过。
-- `pnpm test`：7 个测试文件、21 项测试全部通过。
+- `pnpm test -- --reporter=dot`：16 个测试文件、94 项测试全部通过。
 - `pnpm build` 通过。
-- `cargo test --manifest-path src-tauri/Cargo.toml`：54 项测试全部通过。
-- `cargo build --locked --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol` 桌面调试构建通过。
+- `cargo test --manifest-path src-tauri/Cargo.toml`：56 项测试全部通过。
 - `git diff --check` 通过。
-- `.github/workflows/release.yml` YAML 解析通过，`releaseBody` 仅为「修复了大量已知bug」。
+- `.github/workflows/release.yml` 保持 `releaseName: "Tokeru ${{ github.ref_name }}"`、`releaseBody: "修复了大量已知bug"`、`releaseDraft: false`、`prerelease: false`、`args: --bundles nsis`。
 
 ## 文件
 
